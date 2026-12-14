@@ -122,8 +122,11 @@ class DataPreparator(DataProcessor):
         DuckDB is used whenever possible: it streams the file with a bounded
         memory footprint (`memory_limit`) and spills to `temp_directory` if
         needed. The former pandas implementation (chunks of `chunksize` rows)
-        is kept as a fallback for multi-parquet sources and for encodings that
-        DuckDB does not support (e.g. 'unicode_escape' for HiRID).
+        is kept as a fallback for multi-parquet sources, for encodings that
+        DuckDB does not support (e.g. 'unicode_escape' for HiRID), and for
+        latin-1 files containing C1 control bytes (0x80-0x9F): DuckDB's
+        latin-1 reader refuses them, the pandas latin-1 codec decodes every
+        byte (as BlendedICU always did).
         """
         print(f'Writing {pth_tgt}')
         Path(pth_tgt).parent.mkdir(exist_ok=True)
@@ -134,17 +137,30 @@ class DataPreparator(DataProcessor):
         enc_key = encoding.lower() if isinstance(encoding, str) else encoding
         if (not src_is_multiple_parquet
                 and enc_key in DataPreparator._DUCKDB_ENCODINGS):
-            DataPreparator._write_as_parquet_duckdb(
-                pth_src,
-                pth_tgt,
-                astype_dic=astype_dic,
-                encoding=DataPreparator._DUCKDB_ENCODINGS[enc_key],
-                sep=sep,
-                memory_limit=memory_limit,
-                temp_directory=temp_directory)
-            os.replace(pth_tgt, pth_final)
-            print('  -> Done')
-            return
+            import duckdb
+            try:
+                DataPreparator._write_as_parquet_duckdb(
+                    pth_src,
+                    pth_tgt,
+                    astype_dic=astype_dic,
+                    encoding=DataPreparator._DUCKDB_ENCODINGS[enc_key],
+                    sep=sep,
+                    memory_limit=memory_limit,
+                    temp_directory=temp_directory)
+                os.replace(pth_tgt, pth_final)
+                print('  -> Done')
+                return
+            except duckdb.InvalidInputException as exc:
+                # DuckDB's latin-1 reader rejects the C1 control bytes
+                # (0x80-0x9F) that Windows-1252 exports may contain (e.g.
+                # the right single quote 0x92 of "FFP's" in AmsterdamUMCdb
+                # listitems). Fall back to the pandas reader below, whose
+                # latin-1 codec decodes every byte.
+                if 'latin-1' not in str(exc):
+                    raise
+                print(f'  DuckDB cannot read {pth_src} (latin-1 file with C1 '
+                      f'control bytes), converting with pandas instead '
+                      f'(slower, more memory).')
 
         pqwriter = None
 
