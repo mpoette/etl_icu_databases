@@ -197,7 +197,7 @@ class OMOP_converter(blendedicuTSP):
         The vocabulary is scanned lazily and filtered before collection
         instead of loading millions of rows in pandas.
         """
-        pth_concept_table = fr'{self.aux_pth}OMOP_vocabulary/CONCEPT.parquet'
+        pth_concept_table = fr'{self.voc_pth}CONCEPT.parquet'
         needed_ids = (CONCEPT_IDS_MISC
                       + CONCEPT_IDS_FLAT
                       + list(CONCEPT_IDS_OBS.values())
