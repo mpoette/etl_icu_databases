@@ -27,6 +27,7 @@ ams_prep = AmsterdamPreparator(
 ams_prep.raw_tables_to_parquet()
 
 ams_prep.gen_labels()
+ams_prep.gen_treatment_limitation()
 ams_prep.gen_medication()
 ams_prep.gen_listitems_timeseries()
 ams_prep.gen_num_timeseries()

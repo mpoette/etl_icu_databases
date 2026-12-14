@@ -58,10 +58,20 @@ class blended_FLProcessor(FlatAndLabelsProcessor):
                     'raw_height',
                     'raw_weight',
                     'lengthofstay',
-                    'mortality'
+                    'mortality',
+                    # order of the ICU stays of a patient (1 = first)
+                    'stay_rank',
+                    # real years of admission (the OMOP dates start in 2000)
+                    'admission_year_group',
+                    # hours from ICU admission to the first treatment
+                    # limitation / withdrawal (empty when unknown)
+                    'lim_h',
+                    'arret_h',
                     ]
 
-        labels_blended = pd.concat([*labels.values()])[keepcols]
+        # reindex: a column missing in one database (e.g. lim_h in MIMIC-IV)
+        # is left empty for its stays instead of raising a KeyError.
+        labels_blended = pd.concat([*labels.values()]).reindex(columns=keepcols)
 
         labels_blended['discharge_location'] = (labels_blended.discharge_location
                                                 .fillna('unknown')
@@ -107,6 +117,8 @@ class blended_FLProcessor(FlatAndLabelsProcessor):
                                                  'source_dataset': str,
                                                  'original_uniquepid': str,
                                                  'mortality': int,
+                                                 'lim_h': float,
+                                                 'arret_h': float,
                                                  'origin': str,
                                                  'care_site': str})
                                         .droplevel('source_dataset'))

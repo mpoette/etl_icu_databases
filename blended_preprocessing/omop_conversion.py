@@ -363,9 +363,28 @@ class OMOP_converter(blendedicuTSP):
                                  .set_index('visit_occurrence_id', drop=False))
         
         self.visit_occurrence_ids = self.visit_occurrence.visit_occurrence_id.unique()
+        self.visit_occurrence['preceding_visit_occurrence_id'] = (
+            self._preceding_visits(self.visit_occurrence))
         
         self.labels.index = self.labels.patient.map(self.visit_mapper)
         self.labels = self.labels.rename_axis('visit_occurrence_id')
+
+    def _preceding_visits(self, visit_occurrence):
+        """
+        preceding_visit_occurrence_id: the previous ICU stay of the same
+        person (labels.stay_rank, 1 = first stay). All the stays start on
+        ref_date, so their order is only kept here.
+        """
+        rank = (self.labels.reset_index(drop=True)
+                .assign(visit_occurrence_id=lambda x: x.patient.map(self.visit_mapper))
+                .set_index('visit_occurrence_id')['stay_rank'])
+        df = pd.DataFrame({'person_id': visit_occurrence['person_id'],
+                           'visit_occurrence_id': visit_occurrence['visit_occurrence_id'],
+                           'stay_rank': visit_occurrence['visit_occurrence_id'].map(rank)})
+        df = df.sort_values(['person_id', 'stay_rank'])
+        df['preceding'] = (df.groupby('person_id')['visit_occurrence_id'].shift(1)
+                           .where(df['stay_rank'].notna()))
+        return df['preceding'].reindex(visit_occurrence.index).astype('Int64')
 
     def death_table(self):
         print('Death table...')
@@ -441,6 +460,32 @@ class OMOP_converter(blendedicuTSP):
         obs['observation_datetime'] = self.admission_data_datetime
         self.observation = self.concat([self.observation, obs])
 
+    def _add_source_observation(self, source_value, value_column=None,
+                                hours_column=None):
+        """
+        Adds one OBSERVATION row per stay where the column is filled.
+        * value_column: a value known at admission (value_as_string), dated
+          at the ICU admission (ref_date);
+        * hours_column: an event, dated ref_date + hours from ICU admission.
+        """
+        column = value_column or hours_column
+        if column not in self.labels.columns:
+            return
+        filled = self.labels.loc[self.labels[column].notna()]
+        obs = pd.DataFrame(columns=self.observation.columns, index=filled.index)
+        if hours_column is not None:
+            when = self.ref_date + pd.to_timedelta(filled[column].astype(float), unit='h')
+        else:
+            when = pd.Series(self.ref_date, index=filled.index)
+            obs['value_as_string'] = filled[column].astype(str)
+        obs['observation_concept_id'] = 0
+        obs['observation_source_value'] = source_value
+        obs['visit_occurrence_id'] = obs.index
+        obs['person_id'] = self.visit_occurrence.loc[obs.visit_occurrence_id, 'person_id'].values
+        obs['observation_datetime'] = pd.to_datetime(when).dt.round('s')
+        obs['observation_date'] = obs['observation_datetime'].dt.date
+        self.observation = self.concat([self.observation, obs])
+
     def observation_table(self):
         print('Observation table...')
         self.observation = self.cdm_tables['OBSERVATION']
@@ -460,6 +505,15 @@ class OMOP_converter(blendedicuTSP):
                               column='raw_height',
                               concept_id=607590,
                               unit_concept_id=8582)
+
+        # Not in the standard vocabulary: concept_id 0, meaning given by
+        # observation_source_value (OMOP convention for unmapped data).
+        self._add_source_observation(value_column='admission_year_group',
+                                     source_value='admission_year_group')
+        self._add_source_observation(hours_column='lim_h',
+                                     source_value='limitation_therapeutique')
+        self._add_source_observation(hours_column='arret_h',
+                                     source_value='arret_therapeutique')
 
         self.observation['observation_type_concept_id'] = 38000280
 

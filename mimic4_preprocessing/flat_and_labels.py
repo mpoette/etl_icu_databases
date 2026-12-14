@@ -29,7 +29,10 @@ class mimic4_FLProcessor(FlatAndLabelsProcessor):
         labels = (self.labels.rename(columns={
                                         'stay_id': self.idx_col,
                                         'subject_id': 'uniquepid',
-                                        'hospital_expire_flag': self.mor_col,
+                                        # death in the ICU only (see
+                                        # mimic4Preparator.icu_mortality)
+                                        'icu_expire_flag': self.mor_col,
+                                        'hospital_expire_flag': 'hospital_mortality',
                                         'los': self.los_col,
                                         'first_careunit': 'unit_type'})
                   .set_index(self.idx_col)

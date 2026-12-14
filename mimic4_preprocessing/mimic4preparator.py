@@ -94,11 +94,15 @@ class mimic4Preparator(DataPreparator):
                                 'admission_location',
                                 'insurance',
                                 'discharge_location',
-                                'hospital_expire_flag'])
+                                'hospital_expire_flag',
+                                'deathtime'])
                        .join(icustays, on='hadm_id')
                        .with_columns(
                            pl.col('intime').str.to_datetime("%Y-%m-%d %H:%M:%S"),
                            pl.col('outtime').str.to_datetime("%Y-%m-%d %H:%M:%S"),
+                           # empty when the patient left the hospital alive
+                           pl.col('deathtime').cast(pl.String)
+                             .str.to_datetime("%Y-%m-%d %H:%M:%S", strict=False),
                            pl.duration(seconds=pl.col(self.col_los).mul(self.seconds_in_a_day)).alias(self.col_los)
                            )
                        .collect())
@@ -282,25 +286,82 @@ class mimic4Preparator(DataPreparator):
         self.save(med, self.med_savepath)
         
 
+    @staticmethod
+    def icu_mortality(lf_icustays, tolerance_hours):
+        """
+        Death in the ICU, stay by stay.
+
+        hospital_expire_flag is a death anywhere in the hospital, and it is
+        shared by every ICU stay of the hospital admission. As the OMOP
+        conversion dates every death at the ICU discharge
+        (DEATH.death_datetime = visit_end_datetime), a patient who died on a
+        ward several days after the ICU looked dead at ICU discharge.
+
+        A stay is now counted as a death when admissions.deathtime falls
+        before outtime + tolerance_hours (deathtime is sometimes charted a
+        little after the ICU outtime). Deaths after that, on the ward, are
+        not counted, as in AmsterdamUMCdb (destination == 'Overleden').
+        """
+        tol = pl.duration(minutes=round(tolerance_hours * 60))
+        return lf_icustays.with_columns(
+            icu_expire_flag=(pl.col('deathtime').is_not_null()
+                             & (pl.col('deathtime') >= pl.col('intime'))
+                             & (pl.col('deathtime') <= pl.col('outtime') + tol))
+                            .cast(pl.Int8))
+
+    @staticmethod
+    def stay_order_and_year(lf_icustays, lf_patients):
+        """
+        stay_rank: 1 for the first ICU stay of the patient, 2 for the next...
+        (MIMIC-IV dates are shifted, but by the same amount for every stay of
+        a patient, so the order is kept).
+        admission_year_group: real years of the stay. anchor_year_group is the
+        range of real years of the shifted anchor_year; a stay of shifted year
+        Y took place (Y - anchor_year) years later.
+        """
+        bornes = pl.col('anchor_year_group').str.extract_all(r'\d{4}')
+        decal = pl.col('intime').dt.year() - pl.col('anchor_year').cast(pl.Int32)
+        return (lf_icustays
+                .join(lf_patients.select('subject_id', 'anchor_year',
+                                         'anchor_year_group'),
+                      on='subject_id', how='left')
+                .with_columns(
+                    stay_rank=pl.col('intime').rank('ordinal')
+                               .over('subject_id').cast(pl.Int32),
+                    admission_year_group=pl.concat_str(
+                        [(bornes.list.get(0, null_on_oob=True).cast(pl.Int32) + decal)
+                             .cast(pl.String),
+                         (bornes.list.get(1, null_on_oob=True).cast(pl.Int32) + decal)
+                             .cast(pl.String)],
+                        separator=' - '))
+                .drop('anchor_year', 'anchor_year_group'))
+
     def gen_labels(self):
         print('o Labels')
-        
-        icustays = self.icustays.lazy()
 
-        hospital_mortality = (icustays
-                              .group_by("hadm_id")
-                              .agg(pl.col("hospital_expire_flag").max()))
-        
+        tolerance = self.config.get('icu_death_tolerance_hours',
+                                    {'value': 6})['value']
+        icustays = self.icu_mortality(self.icustays.lazy(), tolerance)
+        patients = pl.scan_parquet(self.patients_parquet_pth)
+        icustays = self.stay_order_and_year(icustays, patients)
+
         self.labels = (icustays.select('subject_id', 'hadm_id',
                                        'stay_id', 'los', 'intime',
-                                       'discharge_location', 'first_careunit')
-                       
-                       .join(hospital_mortality, on='hadm_id')
+                                       'discharge_location', 'first_careunit',
+                                       'hospital_expire_flag',
+                                       'icu_expire_flag',
+                                       'stay_rank', 'admission_year_group')
                         .with_columns(
                             care_site=pl.lit('Beth Israel Deaconess Medical Center')
                             )
                         .sort('stay_id')
                         .collect())
+
+        # Aggregated control: deaths counted with the former and the new rule.
+        print(f"   ICU stays: {self.labels.height} | deaths in the hospital "
+              f"(former rule): {int(self.labels['hospital_expire_flag'].sum())} | "
+              f"deaths in the ICU (deathtime <= outtime + {tolerance} h): "
+              f"{int(self.labels['icu_expire_flag'].sum())}")
 
         self.save(self.labels, self.labels_savepath)
 

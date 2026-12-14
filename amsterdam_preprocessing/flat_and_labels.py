@@ -69,10 +69,21 @@ class Ams_FLProcessor(FlatAndLabelsProcessor):
                                      'specialty',
                                      'destination',
                                      'origin',
-                                     'location']]
+                                     'location',
+                                     'admissionyeargroup']]
 
         labels[self.mor_col] = ((labels['destination'] == 'Overleden')
                                 .astype(int))
+
+        # Order of the ICU stays of a patient and real years of admission.
+        labels['stay_rank'] = labels['admissioncount']
+        labels['admission_year_group'] = labels['admissionyeargroup']
+
+        # Hours to the first treatment limitation / withdrawal (step 1,
+        # AmsterdamPreparator.gen_treatment_limitation).
+        lim = self.load(f'{self.savepath}/treatment_limitation.parquet')
+        labels = labels.merge(lim[['admissionid', 'lim_h', 'arret_h']],
+                              on='admissionid', how='left')
         
         labels['gender'] = (labels.gender.fillna('unknown')
                                   .replace(self.gender_mapping))
