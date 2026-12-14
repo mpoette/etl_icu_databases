@@ -301,12 +301,16 @@ class mimic4Preparator(DataPreparator):
         before outtime + tolerance_hours (deathtime is sometimes charted a
         little after the ICU outtime). Deaths after that, on the ward, are
         not counted, as in AmsterdamUMCdb (destination == 'Overleden').
+        A stay with no recorded outtime (never closed: 7 stays in MIMIC-IV
+        3.1, all with a deathtime days later) cannot be checked against the
+        rule and is not counted as a death in the ICU.
         """
         tol = pl.duration(minutes=round(tolerance_hours * 60))
         return lf_icustays.with_columns(
             icu_expire_flag=(pl.col('deathtime').is_not_null()
                              & (pl.col('deathtime') >= pl.col('intime'))
                              & (pl.col('deathtime') <= pl.col('outtime') + tol))
+                            .fill_null(False)
                             .cast(pl.Int8))
 
     @staticmethod

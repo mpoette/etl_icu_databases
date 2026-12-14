@@ -25,17 +25,19 @@ def test_icu_mortality():
     stays = pl.LazyFrame({
         # 1 died in the ICU, 2 died 3 h after outtime, 3 died on the ward 5 days
         # later, 4 alive, 5 and 6: two ICU stays of the same admission, death
-        # during the second one.
-        'stay_id':   [1, 2, 3, 4, 5, 6],
-        'hadm_id':   [10, 20, 30, 40, 50, 50],
-        'intime':    [T0] * 5 + [T0 + 100 * H],
-        'outtime':   [T0 + 48 * H] * 5 + [T0 + 150 * H],
-        'deathtime': [T0 + 47 * H, T0 + 51 * H, T0 + 168 * H, None, T0 + 149 * H, T0 + 149 * H],
+        # during the second one, 7: no outtime recorded (the rule cannot be
+        # checked), death days after the admission.
+        'stay_id':   [1, 2, 3, 4, 5, 6, 7],
+        'hadm_id':   [10, 20, 30, 40, 50, 50, 60],
+        'intime':    [T0] * 5 + [T0 + 100 * H, T0],
+        'outtime':   [T0 + 48 * H] * 5 + [T0 + 150 * H, None],
+        'deathtime': [T0 + 47 * H, T0 + 51 * H, T0 + 168 * H, None, T0 + 149 * H, T0 + 149 * H,
+                      T0 + 100 * H],
     })
     out = mimic4Preparator.icu_mortality(stays, tolerance_hours=6).collect().sort('stay_id')
-    assert out['icu_expire_flag'].to_list() == [1, 1, 0, 0, 0, 1], out
+    assert out['icu_expire_flag'].to_list() == [1, 1, 0, 0, 0, 1, 0], out
     out0 = mimic4Preparator.icu_mortality(stays, tolerance_hours=0).collect().sort('stay_id')
-    assert out0['icu_expire_flag'].to_list() == [1, 0, 0, 0, 0, 1], out0
+    assert out0['icu_expire_flag'].to_list() == [1, 0, 0, 0, 0, 1, 0], out0
 
 
 def test_stay_order_and_year():
