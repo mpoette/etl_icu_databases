@@ -6,6 +6,8 @@ auxillary_files/OMOP_vocabulary/
 
 # Personal settings: folders of the source databases (template: paths.example.json)
 paths.json
+# Machine-specific VSCode workspace (absolute paths)
+*.code-workspace
 # Never version credentials or extracted data
 pgpass.conf
 .pgpass
