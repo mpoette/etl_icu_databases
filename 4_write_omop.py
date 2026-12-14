@@ -8,9 +8,11 @@ Two kinds of outputs are written (see 'omop_output_path' in paths.json):
     * {omop_output_path}/{dataset}/ : one OMOP database per source database
 """
 import resource_limits  # noqa: F401  (must come before polars)
+import etl_config
 from blended_preprocessing.omop_conversion import OMOP_converter
 
-DATASETS = ['mimic4', 'amsterdam']
+# Databases listed in "datasets" in paths.json (default: every configured source).
+DATASETS = etl_config.load_paths()['datasets']
 
 for source_dataset in [None] + DATASETS:
     print(f"\n===== OMOP: {source_dataset or 'blended'} =====")

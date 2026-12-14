@@ -11,8 +11,20 @@ import natsort
 import pandas as pd
 import polars as pl
 
+import etl_config
+
 
 class DataProcessor:
+    """
+    Base class of every processing step. It reads the configuration once:
+        * self.pth_dic: folders and sources, from paths.json (or the file
+          given by the ETL_PATHS environment variable), see etl_config.py;
+        * self.config: processing options, from config.json.
+    and defines the layout of the intermediate files under data_path:
+        {data_path}/{dataset}_data/raw_parquet/   raw tables as parquet
+        {data_path}/{dataset}_data/               extracted tables (step 1)
+        {data_path}/blended_data/                 harmonized data (steps 2-3)
+    """
     def __init__(self,
                  dataset,
                  datasets=('eicu', 'mimic4', 'mimic3', 'hirid', 'amsterdam')):
@@ -20,8 +32,8 @@ class DataProcessor:
         self.dataset = dataset
         self.SEED = 974
         self.n_patient_chunk = 1000
-        self.pth_dic = self._read_json('paths.json')
-        self.config = self._read_json('config.json')
+        self.pth_dic = etl_config.load_paths()
+        self.config = etl_config.load_settings()
         self.data_pth = self.pth_dic['data_path']
         self.blendedicu_pth = self.data_pth+'/blended_data/'
         self.labels_pths = {d: self._preprocessed_pth(d, 'labels') for d in self.datasets}
@@ -37,10 +49,13 @@ class DataProcessor:
         self.aux_pth = self.pth_dic['auxillary_files']
         self.voc_pth = self.pth_dic['vocabulary']
         self.user_input_pth = self.pth_dic['user_input']
-        try:
-            self.source_pth = self.pth_dic[f'{self.dataset}_source_path']
-        except KeyError:
-            self.source_pth = None
+        # 'files' or 'postgres' (None for steps that do not read a source).
+        self.source_type = self.pth_dic.get(f'{self.dataset}_source_type')
+        # Folder of the raw csv files; None when the source is postgres only.
+        self.source_pth = self.pth_dic.get(f'{self.dataset}_source_path')
+        # Connection settings when the source is postgres (no password).
+        self.pg_cfg = self.pth_dic.get(f'{self.dataset}_postgres')
+        self.overwrite_raw_parquet = self.pth_dic.get('overwrite_raw_parquet', False)
         
         self.med_file = self.aux_pth + 'medications_v11.json'
         self.diag_file = self.aux_pth + 'diagnoses.json'

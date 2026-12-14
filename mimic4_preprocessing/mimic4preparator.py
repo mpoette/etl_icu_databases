@@ -20,8 +20,14 @@ class mimic4Preparator(DataPreparator):
                  icustays_pth,
                  patients_pth):
         
+        """
+        Each *_pth argument is the path of a MIMIC-IV table relative to the
+        root of the release ('icu/chartevents.csv.gz'). The folder name
+        ('icu' or 'hosp') and the file name also identify the table when the
+        source is PostgreSQL.
+        """
         super().__init__(dataset='mimic4', col_stayid='stay_id')
-        # No csv source path is needed when the tables come from postgres.
+        # No csv folder is needed when the tables come from postgres.
         source_pth = self.source_pth or ''
         self.table_pths = [chartevents_pth, labevents_pth, d_labitems_pth,
                            admissions_pth, diagnoses_pth, d_diagnoses_pth,
@@ -60,57 +66,22 @@ class mimic4Preparator(DataPreparator):
         
     def raw_tables_to_parquet(self):
         """
-        Writes initial csv.gz files to parquet files. This operations 
-        needs only to be done once and allows further methods to be 
-        done laziy using polars.
-        If 'mimic4_postgres' is set in paths.json, the tables are read from
-        the postgres database instead (see raw_tables_to_parquet_from_postgres).
+        Writes the raw MIMIC-IV tables to parquet, once (existing files are
+        kept). Depending on sources.mimic4.type in paths.json, the tables come
+        from the csv.gz files of the official release ("files") or from a
+        PostgreSQL database built with the MIMIC-IV loading scripts
+        ("postgres", schemas mimiciv_icu / mimiciv_hosp by default). The
+        parquet files are the same in both cases.
         """
-        if self.pth_dic.get('mimic4_postgres'):
-            return self.raw_tables_to_parquet_from_postgres()
-        for i, src_pth in enumerate([
-                self.admissions_pth,
-                self.icustays_pth,
-                self.patients_pth,
-                self.d_labitems_pth,
-                self.d_diagnoses_pth,
-                self.d_items_pth,
-                self.diagnoses_pth,
-                self.outputevents_pth,
-                self.inputevents_pth,
-                self.labevents_pth,
-                self.chartevents_pth,
-                ]):
-            tgt = self.raw_as_parquet_pth + self._get_name_as_parquet(src_pth)
-            if Path(tgt).is_file() and i==0:
-                inp = input('Some parquet files already exist, skip conversion to parquet ?[n], y')
-                if inp.lower() == 'y':
-                    break
-            
-            self.write_as_parquet(src_pth, tgt)
-
-
-
-    def raw_tables_to_parquet_from_postgres(self, overwrite=False):
-        """
-        Streams the MIMIC-IV tables from postgres to parquet, with the same
-        file names and column types as the csv.gz conversion.
-        The table of each path is found from its folder ('icu/...' or
-        'hosp/...') and its name ('chartevents.csv.gz' -> chartevents).
-        Existing parquet files are kept unless overwrite is True.
-        """
-        from database_processing.postgres_export import pg_table_to_parquet
-
-        cfg = self.pth_dic['mimic4_postgres']
-        schemas = cfg.get('schemas', {'icu': 'mimiciv_icu', 'hosp': 'mimiciv_hosp'})
+        schemas = (self.pg_cfg or {}).get('schemas', {'icu': 'mimiciv_icu',
+                                                      'hosp': 'mimiciv_hosp'})
+        tables = []
         for pth in self.table_pths:
+            # 'icu/chartevents.csv.gz' -> schema of 'icu', table 'chartevents'
             module = Path(pth.strip('/')).parts[0]
             table = self._get_name_as_parquet(pth).removesuffix('.parquet')
-            tgt = self.raw_as_parquet_pth + self._get_name_as_parquet(pth)
-            if Path(tgt).is_file() and not overwrite:
-                print(f'{tgt} exists, skipped.')
-                continue
-            pg_table_to_parquet(cfg, schemas[module], table, tgt)
+            tables.append((pth, schemas[module], table))
+        self.convert_raw_tables(tables)
 
     def gen_icustays(self):
         

@@ -1,9 +1,16 @@
 """
-This code extracts the data from the Amsterdam dataset 
-('amsterdam_source_path' in paths.json).
+Step 1 for AmsterdamUMCdb: extracts the data used by the pipeline.
 
-It creates a set of .parquet files at the specified path 
-('amsterdam' in paths.json). 
+Source (sources.amsterdam in paths.json, see etl_config.py):
+    * "type": "files": the csv.gz files of the release, in "path";
+    * "type": "postgres": a PostgreSQL database containing the tables
+      admissions, drugitems, listitems and numericitems in the schema
+      sources.amsterdam.postgres.schema. Connection as for MIMIC-IV (libpq
+      service or environment variables, password in pgpass.conf or
+      PGPASSWORD).
+
+Outputs: {data_path}/amsterdam_data/raw_parquet/ (raw tables, written once)
+and the extracted tables in {data_path}/amsterdam_data/.
 Approximate running time: 
     * raw_tables_to_parquet()  30min #only run once. csv.gz -> parquet with no data changes.
     * gen_* : 11min

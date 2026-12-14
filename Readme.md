@@ -1,41 +1,297 @@
-etl_icu_databases — adapted from BlendedICU
+etl_icu_databases
 ===
 
-This repository is derived from the
-[BlendedICU code](https://github.com/USM-CHU-FGuyon/BlendedICU) (MIT License,
-copyright Matthieu Oliver, see `LICENSE`). Its git history is kept. It builds
-OMOP CDM versions of **MIMIC-IV** and **AmsterdamUMCdb**, one per database and
-one blended. The original README follows the list of changes.
+OMOP CDM ETL for **MIMIC-IV** and **AmsterdamUMCdb**, giving one OMOP
+database per source database and one blended OMOP database.
 
-Main changes from upstream:
+The code is derived from [BlendedICU](https://github.com/USM-CHU-FGuyon/BlendedICU)
+(MIT License, copyright Matthieu Oliver, see `LICENSE`), whose git history is
+kept. The [original README](#original-readme) follows this guide: it describes
+the processing steps in detail.
 
-- **Memory use**: CSV → parquet conversions with DuckDB (memory and thread
-  limits in `config.json`), lazy polars pipelines written with `sink_parquet`,
-  deduplication by patient bucket instead of a global `unique()`. Thread limits
-  are set by `resource_limits.py`, imported first by every numbered script.
-- **polars 2.x**: code migrated from polars 0.20 (`env.yml`: Python 3.11,
-  polars 2.2, pandas 2.2, duckdb).
-- **MIMIC-IV from PostgreSQL**: if `paths.json` contains `mimic4_postgres`,
-  step 1 exports the tables with `psql` (`database_processing/postgres_export.py`)
-  and checks row counts. The password is never stored in the repository: psql
-  reads it from `pgpass.conf` / `~/.pgpass` or `PGPASSWORD`.
-- **Outputs**: `omop_output_path` in `paths.json`; step 4 writes
-  `omop_data/blended/` and one folder per database (`omop_data/mimic4/`,
-  `omop_data/amsterdam/`).
-- **Vocabulary aligned with
-  [INDICATE](https://indicate-eu.github.io/data-dictionary/#/concept-sets)**:
-  concepts and units in `auxillary_files/user_input/timeseries_variables.csv`
-  were changed so that each concept belongs to its INDICATE concept set
-  (`indicate_concept_sets.csv`). Check with `python -m omopize.check_indicate`.
+**No patient data is included.** Access to MIMIC-IV
+([PhysioNet](https://physionet.org/content/mimiciv/)) and AmsterdamUMCdb
+([Amsterdam Medical Data Science](https://amsterdammedicaldatascience.nl/))
+requires your own credentialed access and data use agreement. Keep the source
+data, the intermediate files and the OMOP outputs out of synchronised or
+shared folders.
+
+Contents
+---
+1. [Installation](#installation)
+2. [Configuration](#configuration): folders, sources (files or PostgreSQL), credentials
+3. [Running the ETL](#running-the-etl)
+4. [Files produced](#files-produced)
+5. [Vocabulary: INDICATE concept sets](#vocabulary-indicate-concept-sets)
+6. [Adding a variable](#adding-a-variable)
+7. [Changes from BlendedICU](#changes-from-blendedicu)
+
+Installation
+---
+The recommended way is [uv](https://docs.astral.sh/uv/getting-started/installation/),
+which installs Python 3.11 and the exact versions of the dependencies by itself.
+
+**Without creating an environment.** `run_etl.py` declares its dependencies
+in its header ([PEP 723](https://peps.python.org/pep-0723/)), locked in
+`run_etl.py.lock`. uv installs them in a cached environment, also used by the
+steps that `run_etl.py` launches:
+```bash
+uv run run_etl.py --check
+uv run run_etl.py
+```
+
+**With a project environment** (`.venv/`, from `pyproject.toml` and
+`uv.lock`), to run the scripts one by one or work on the code:
+```bash
+uv sync                                  # add --extra figures for the article figures
+uv run python 2_harmonize_mimic4.py
+```
+
+**With conda** (no locked versions):
+```bash
+conda env create -f env.yml -n etl_icu
+conda activate etl_icu
+python run_etl.py --check
+```
+
+Python 3.11 to 3.13, polars 2.2, pandas 2.2, pyarrow, DuckDB. A PostgreSQL
+source also needs the `psql` client, installed with PostgreSQL; it is not a
+Python package.
+
+The OMOP vocabulary is downloaded from [Athena](https://athena.ohdsi.org/)
+with at least the vocabularies SNOMED, LOINC, RxNorm, RxNorm Extension, UCUM
+and OMOP Extension. Unzip it in the folder given by `vocabulary` (step 0
+converts `CONCEPT.csv` and `CONCEPT_RELATIONSHIP.csv` to parquet).
+
+Configuration
+---
+Two files are read by every step:
+
+| File | Versioned | Content |
+|---|---|---|
+| `paths.json` | **no** (personal) | folders and sources, read by `etl_config.py` |
+| `config.json` | yes | processing options and resource limits |
+
+### `paths.json`
+Copy the template and edit it:
+```bash
+cp paths.example.json paths.json
+```
+```json
+{
+  "data_path": "D:/etl_icu/work/",
+  "omop_output_path": "D:/etl_icu/omop_data/",
+  "vocabulary": "D:/athena/vocabulary/",
+  "datasets": ["mimic4", "amsterdam"],
+  "sources": {
+    "mimic4": {
+      "type": "files",
+      "path": "D:/physionet/mimic-iv-3.1/",
+      "postgres": {"service": "mimiciv",
+                   "schemas": {"icu": "mimiciv_icu", "hosp": "mimiciv_hosp"}}
+    },
+    "amsterdam": {
+      "type": "postgres",
+      "path": "D:/amsterdamumcdb/1.0.2/",
+      "postgres": {"service": "amsterdamumcdb", "schema": "amsterdamumcdb"}
+    }
+  },
+  "postgres_client": {"psql": null, "tmp_dir": null},
+  "overwrite_raw_parquet": false
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `data_path` | intermediate ETL files (needs room: about 2× the source data) |
+| `omop_output_path` | final OMOP outputs (default: `{data_path}/omop_data/`) |
+| `vocabulary` | Athena vocabulary folder (default: `auxillary_files/OMOP_vocabulary/`) |
+| `datasets` | databases to process (default: those in `sources`) |
+| `sources.<db>.type` | `"files"`: csv.gz files of the official release; `"postgres"`: a PostgreSQL database |
+| `sources.<db>.path` | folder of the csv.gz files (MIMIC-IV: the folder that contains `hosp/` and `icu/`) |
+| `sources.<db>.postgres` | connection without password: `service` (recommended) and/or `host`, `port`, `dbname`, `user`; MIMIC-IV `schemas`, AmsterdamUMCdb `schema`; optional `tables` to rename tables, e.g. `{"numericitems": "numericitems_v2"}` |
+| `postgres_client.psql` | path of `psql` if it is not in the PATH |
+| `postgres_client.tmp_dir` | temporary csv files of the exports (default `{data_path}/pg_tmp/`); needs as much room as the largest uncompressed table |
+| `postgres_client.service_file`, `passfile` | non-default locations of `pg_service.conf` / `pgpass.conf` |
+| `overwrite_raw_parquet` | convert the raw tables again even if their parquet files exist |
+
+Relative paths are resolved from the root of the repository. Another
+configuration file can be used with `run_etl.py --config my_paths.json` or the
+`ETL_PATHS` environment variable. `auxillary_files`, `user_input` and
+`medication_mapping_files` default to the folders of the repository and can
+be overridden in the same way. The former flat keys of BlendedICU
+(`mimic4_source_path`...) are still accepted.
+
+### PostgreSQL sources and credentials
+A database is read from PostgreSQL with `"type": "postgres"` (or
+`--mimic4-source postgres` / `--amsterdam-source postgres`). The tables are
+exported with `psql` to temporary csv files, converted to parquet with DuckDB,
+and their row counts are checked against PostgreSQL. The parquet files are
+the same as with the csv.gz files, so the rest of the pipeline does not
+depend on the source type.
+
+**No password is stored in the repository or accepted in `paths.json`, and no
+password option exists on the command line** (a `password` key is refused).
+Keep the connection settings in your personal libpq service file and the
+password in your personal password file:
+
+| | Service file | Password file |
+|---|---|---|
+| Windows | `%APPDATA%\postgresql\.pg_service.conf` | `%APPDATA%\postgresql\pgpass.conf` |
+| Linux / macOS | `~/.pg_service.conf` | `~/.pgpass` (`chmod 600`) |
+
+```ini
+# .pg_service.conf
+[mimiciv]
+host=localhost
+port=5432
+dbname=mimiciv
+user=YOUR_USER
+```
+```text
+# pgpass.conf: hostname:port:database:username:password
+localhost:5432:mimiciv:YOUR_USER:YOUR_PASSWORD
+```
+`paths.json` then only contains `"service": "mimiciv"`. The libpq
+environment variables (`PGSERVICE`, `PGHOST`, `PGPORT`, `PGDATABASE`,
+`PGUSER`, `PGPASSWORD`) also work. `psql` is run with `-w`: a missing password
+fails immediately instead of waiting for input.
+
+Expected tables:
+* MIMIC-IV, as created by the
+  [MIMIC-IV PostgreSQL scripts](https://github.com/MIT-LCP/mimic-code/tree/main/mimic-iv/buildmimic/postgres):
+  `mimiciv_icu.{chartevents, d_items, icustays, inputevents, outputevents}`
+  and `mimiciv_hosp.{admissions, d_icd_diagnoses, d_labitems, diagnoses_icd, labevents, patients}`.
+* AmsterdamUMCdb: `admissions`, `drugitems`, `listitems`, `numericitems` in the
+  schema `sources.amsterdam.postgres.schema`, with the columns of the csv files.
+
+### `config.json`
+Processing options of BlendedICU (resampling, imputation, clipping, see the
+file) and resource limits:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `polars_max_threads` | 6 | threads used by polars |
+| `duckdb_threads` | 6 | threads used by DuckDB for the conversions to parquet |
+| `duckdb_memory_limit` | `"8GB"` | DuckDB memory limit; above it, DuckDB writes to disk |
+
+With these values, the whole ETL on MIMIC-IV (from PostgreSQL) used at most
+about 3 GB of RAM on a 6-core, 32 GB machine.
+
+Running the ETL
+---
+`run_etl.py` (`uv run run_etl.py`, or `python run_etl.py` in an environment)
+runs the steps one after the other, each in its own Python process, and stops at the first error. Command line options override
+`paths.json`.
+
+```bash
+uv run run_etl.py --check                        # show the settings, test PostgreSQL connections
+uv run run_etl.py                                # every step
+uv run run_etl.py --steps 2 3 4                  # some steps
+uv run run_etl.py --datasets mimic4              # MIMIC-IV only
+uv run run_etl.py --mimic4-source postgres --mimic4-pg-service mimiciv
+uv run run_etl.py --amsterdam-source files --amsterdam-path D:/amsterdamumcdb/1.0.2/
+uv run run_etl.py --data-dir D:/etl_icu/work --output-dir D:/etl_icu/omop_data
+uv run run_etl.py --help                         # every option
+```
+
+| Step | Script | Does |
+|---|---|---|
+| 0 | `0_prepare_files.py` | vocabulary to parquet, medication mapping |
+| 1 | `1_extract_mimic4.py`, `1_extract_amsterdam.py` | raw tables to parquet (once), extraction |
+| 2 | `2_harmonize_mimic4.py`, `2_harmonize_amsterdam.py` | names, units, bounds of each database |
+| 3 | `3_harmonize_blendedICU_labels.py` | blended labels and diagnoses |
+| 4 | `4_write_omop.py` | OMOP CDM, blended and per database |
+
+The settings used are written to `{data_path}/etl_run_config.json`. Each
+script can also be run on its own (`uv run python 2_harmonize_mimic4.py`): it then
+reads `paths.json`, or the file given by `ETL_PATHS`.
+
+The raw tables are converted to parquet once: later runs reuse them (use
+`--overwrite-raw` to convert them again). An interrupted conversion leaves no
+partial file behind.
+
+Files produced
+---
+```
+{data_path}/
+    mimic4_data/raw_parquet/      raw tables (parquet), step 1
+    mimic4_data/                  extracted tables, step 1
+    amsterdam_data/...            same for AmsterdamUMCdb
+    blended_data/                 harmonized data, steps 2-3
+    pg_tmp/                       temporary csv files of PostgreSQL exports (emptied)
+    etl_run_config.json           settings of the last run_etl.py run
+{omop_output_path}/
+    blended/                      OMOP CDM tables (parquet) of all databases
+    mimic4/                       OMOP CDM tables of MIMIC-IV only
+    amsterdam/                    OMOP CDM tables of AmsterdamUMCdb only
+```
+The identifiers are the same in the blended and per-database outputs: each
+per-database output is the subset of the blended one for that database.
+
+Vocabulary: INDICATE concept sets
+---
+The concepts and units of `auxillary_files/user_input/timeseries_variables.csv`
+are aligned with the [INDICATE data dictionary](https://indicate-eu.github.io/data-dictionary/#/concept-sets):
+each `concept_id` belongs to the INDICATE concept set of the variable
+(`auxillary_files/user_input/indicate_concept_sets.csv`), and the
+`unit_concept_id` is the unit recommended by INDICATE. Check it with:
+```bash
+uv run python -m omopize.check_indicate
+```
+It downloads the INDICATE concept sets from GitHub and exits with an error if
+a concept is not in its set.
+
+Adding a variable
+---
+A numeric time series variable is added to the `MEASUREMENT` table in four
+places:
+1. `auxillary_files/user_input/timeseries_variables.csv`: one row with the
+   standard `concept_id` (taken from the INDICATE concept set if there is one,
+   otherwise a standard LOINC or SNOMED concept), the blended name, the label
+   in each database (MIMIC-IV: `label` of `d_items` / `d_labitems`;
+   AmsterdamUMCdb: `item`), `user_min` / `user_max`, `is_numeric`,
+   `agg_method` (`mean` or `last`) and the `unit_concept_id` of the target unit.
+2. `auxillary_files/user_input/indicate_concept_sets.csv`: the INDICATE concept
+   set of the variable (left empty if there is none), then
+   `uv run python -m omopize.check_indicate`.
+3. If the source unit differs from the target unit: a conversion in
+   `_harm_expressions_mimic4` / `_harm_expressions_amsterdam`
+   (`database_processing/timeseriesprocessor.py`), keyed by the **blended** name.
+4. MIMIC-IV only: the label in `_timeseries_keepvars` (chartevents) or
+   `_lab_keepvars` (labevents) of `mimic4_preprocessing/mimic4preparator.py`.
+   AmsterdamUMCdb items are selected from the csv file automatically.
+
+Then run steps 1 to 4 again (`uv run run_etl.py --steps 1 2 3 4`); the raw
+parquet files are reused. Only numeric variables go to `MEASUREMENT`; drugs
+are mapped in `auxillary_files/medications_v11.json` and diagnoses in
+`auxillary_files/diagnoses.json`.
+
+Changes from BlendedICU
+---
+- **Sources**: each database can be read from its csv.gz files or from
+  PostgreSQL (`database_processing/postgres_export.py`), credentials outside
+  the repository; folders and sources in one personal `paths.json`
+  (`etl_config.py`); command line `run_etl.py`.
+- **Dependencies**: uv (`pyproject.toml`, `uv.lock`, PEP 723 header of
+  `run_etl.py` locked in `run_etl.py.lock`); `env.yml` kept for conda.
+- **Memory use**: csv → parquet with DuckDB (bounded memory), lazy polars
+  queries written with `sink_parquet`, deduplication by patient bucket
+  instead of a global `unique()`, thread limits (`resource_limits.py`,
+  imported first by every script).
+- **polars 2.x**: code migrated from polars 0.20.
+- **Outputs**: blended OMOP and one OMOP output per database.
+- **Vocabulary**: concepts and units aligned with INDICATE, `check_indicate`.
 - **Bug fixes**: `MEASUREMENT.person_id` always 0, measurement dates, int32
-  truncation of `location_id`, GCS motor/verbal swap, MIMIC glucose left in
+  truncation of `location_id`, GCS motor/verbal swap, MIMIC-IV glucose left in
   mg/dL, wrong unit concepts, ventilator mode codes exported as numeric
-  measurements, shared state between successive OMOP converters.
+  measurements, shared state between successive OMOP converters, step 0
+  overwriting the versioned list of drug names.
 
-Only the MIMIC-IV and AmsterdamUMCdb paths were migrated and tested; eICU,
-HiRID and MIMIC-III scripts are as upstream. `DRUG_EXPOSURE` is still disabled.
-No patient data is included: access to MIMIC-IV and AmsterdamUMCdb requires
-your own credentialed access and data use agreement.
+Limitations: only MIMIC-IV and AmsterdamUMCdb were migrated and tested (the
+eICU, HiRID and MIMIC-III scripts are as in BlendedICU, files only);
+`DRUG_EXPOSURE` is still disabled, as in BlendedICU; the AmsterdamUMCdb path
+was tested on synthetic data only.
 
 Original README
 ===
@@ -85,6 +341,8 @@ Before you begin
 
 The codes require some user input to run. 
 #### `paths.json` 
+*In this repository, see [Configuration](#configuration) instead: the format below is the former one (still accepted).*
+
 Fill the following paths in the `path.json` file. The file should be formatted as such:
 ```
 {

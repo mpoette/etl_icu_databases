@@ -3,3 +3,16 @@ __pycache__/
 *pyc
 auxillary_files/medications.json
 auxillary_files/OMOP_vocabulary/
+
+# Personal settings: folders of the source databases (template: paths.example.json)
+paths.json
+# Never version credentials or extracted data
+pgpass.conf
+.pgpass
+.pg_service.conf
+pg_service.conf
+*.parquet
+*.part
+
+# uv environment (recreated by uv sync)
+.venv/

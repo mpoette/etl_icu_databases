@@ -12,11 +12,19 @@ class AmsterdamPreparator(DataPreparator):
                  drugitems_pth,
                  numericitems_pth,
                  listitems_pth):
+        """
+        Each *_pth argument is the file name of an AmsterdamUMCdb table in the
+        source folder ('numericitems.csv.gz'). Without extension, it is also
+        the table name when the source is PostgreSQL.
+        """
         super().__init__(dataset='amsterdam', col_stayid='admissionid')
-        self.admission_pth = self.source_pth + admission_pth
-        self.drugitems_pth = self.source_pth + drugitems_pth
-        self.numericitems_pth = self.source_pth + numericitems_pth
-        self.listitems_pth = self.source_pth + listitems_pth
+        # No csv folder is needed when the tables come from postgres.
+        source_pth = self.source_pth or ''
+        self.table_pths = [admission_pth, drugitems_pth, listitems_pth, numericitems_pth]
+        self.admission_pth = source_pth + admission_pth
+        self.drugitems_pth = source_pth + drugitems_pth
+        self.numericitems_pth = source_pth + numericitems_pth
+        self.listitems_pth = source_pth + listitems_pth
 
         self.admission_parquet_pth = self.raw_as_parquet_pth + self._get_name_as_parquet(admission_pth)
         self.drugitems_parquet_pth = self.raw_as_parquet_pth + self._get_name_as_parquet(drugitems_pth)
@@ -31,29 +39,20 @@ class AmsterdamPreparator(DataPreparator):
 
     def raw_tables_to_parquet(self):
         """
-        Writes initial csv.gz files to parquet files. This operations 
-        needs only to be done once and allows further methods to be 
-        done laziy using polars.
+        Writes the raw AmsterdamUMCdb tables to parquet, once (existing files
+        are kept). Depending on sources.amsterdam.type in paths.json, the
+        tables come from the csv.gz files of the release (latin-1 encoded) or
+        from a PostgreSQL database (schema set by sources.amsterdam.postgres.schema,
+        tables admissions, drugitems, listitems, numericitems, which can be
+        renamed with "tables"). The parquet files are the same in both cases.
         """
-        for i, src_pth in enumerate([
-                self.admission_pth,
-                self.drugitems_pth,
-                self.listitems_pth,
-                self.numericitems_pth,
-                ]):
+        schema = (self.pg_cfg or {}).get('schema', 'public')
+        self.convert_raw_tables(
+            [(pth, schema, self._get_name_as_parquet(pth).removesuffix('.parquet'))
+             for pth in self.table_pths],
+            astype_dic={},
+            encoding='ISO-8859-1')
 
-            tgt = self.raw_as_parquet_pth + self._get_name_as_parquet(src_pth)
-            print(src_pth, tgt)
-            if Path(tgt).is_file() and i==0:
-                inp = input('Some parquet files already exist, skip conversion to parquet ?[n], y')
-                if inp.lower() == 'y':
-                    break
-            
-            self.write_as_parquet(src_pth,
-                                  tgt,
-                                  astype_dic={},
-                                  encoding='ISO-8859-1')
-            
     def gen_labels(self):
         print('Labels...')
         admissions = (pl.scan_parquet(self.admission_parquet_pth)

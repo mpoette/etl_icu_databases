@@ -1,0 +1,35 @@
+{
+  "_comment": "Copy this file to paths.json (not versioned) and set your own folders. Relative paths are resolved from the root of the repository. See etl_config.py and the README.",
+
+  "data_path": "D:/etl_icu/work/",
+  "omop_output_path": "D:/etl_icu/omop_data/",
+  "vocabulary": "D:/athena/vocabulary/",
+
+  "datasets": ["mimic4", "amsterdam"],
+
+  "sources": {
+    "mimic4": {
+      "type": "files",
+      "path": "D:/physionet/mimic-iv-3.1/",
+      "postgres": {
+        "service": "mimiciv",
+        "schemas": {"icu": "mimiciv_icu", "hosp": "mimiciv_hosp"}
+      }
+    },
+    "amsterdam": {
+      "type": "files",
+      "path": "D:/amsterdamumcdb/1.0.2/",
+      "postgres": {
+        "service": "amsterdamumcdb",
+        "schema": "amsterdamumcdb"
+      }
+    }
+  },
+
+  "postgres_client": {
+    "psql": null,
+    "tmp_dir": null
+  },
+
+  "overwrite_raw_parquet": false
+}

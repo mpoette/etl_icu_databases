@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import polars as pl
@@ -9,6 +10,12 @@ from database_processing.dataprocessor import DataProcessor
 
 
 class DataPreparator(DataProcessor):
+    """
+    Step 1 (extraction) of a source database. Subclasses first convert the
+    raw tables to parquet with convert_raw_tables(), from csv files or from
+    PostgreSQL depending on the source type set in paths.json, then build the
+    extracted tables with lazy polars queries on those parquet files.
+    """
     def __init__(self, dataset, col_stayid):
         super().__init__(dataset)
         self.col_stayid = col_stayid
@@ -49,6 +56,42 @@ class DataPreparator(DataProcessor):
             raise ValueError('Run gen_labels first !')
 
 
+    def convert_raw_tables(self, tables, **write_kwargs):
+        """
+        Writes the raw tables of the source database to
+        {data_path}/{dataset}_data/raw_parquet/{table}.parquet.
+
+        tables: list of (csv_path, schema, table) where
+            * csv_path is relative to the source folder ('icu/chartevents.csv.gz');
+              its name gives the parquet file name ('chartevents.parquet');
+            * schema, table locate the same table in PostgreSQL (the table can
+              be renamed with "tables" in the postgres settings).
+        write_kwargs are passed to write_as_parquet (csv sources only).
+
+        Existing parquet files are kept (the conversion is done once and an
+        interrupted run resumes) unless overwrite_raw_parquet is set.
+        """
+        overwrite = self.overwrite_raw_parquet
+        if self.source_type == 'postgres':
+            from database_processing.postgres_export import export_tables
+            renamed = self.pg_cfg.get('tables', {})
+            export_tables(self.pg_cfg,
+                          [(schema, renamed.get(table, table), self._get_name_as_parquet(csv_pth))
+                           for csv_pth, schema, table in tables],
+                          self.raw_as_parquet_pth,
+                          overwrite=overwrite)
+            return
+        if not self.source_pth:
+            raise ValueError(f'No folder given for the {self.dataset} files: set '
+                             f'sources.{self.dataset}.path in paths.json.')
+        for csv_pth, _, _ in tables:
+            src = self.source_pth + csv_pth.lstrip('/')
+            tgt = self.raw_as_parquet_pth + self._get_name_as_parquet(csv_pth)
+            if Path(tgt).is_file() and not overwrite:
+                print(f'{tgt} exists, skipped (set overwrite_raw_parquet to convert again).')
+                continue
+            self.write_as_parquet(src, tgt, **write_kwargs)
+
     # Encodings that DuckDB's CSV reader handles natively.
     _DUCKDB_ENCODINGS = {None: 'utf-8',
                          'utf-8': 'utf-8',
@@ -84,6 +127,9 @@ class DataPreparator(DataProcessor):
         """
         print(f'Writing {pth_tgt}')
         Path(pth_tgt).parent.mkdir(exist_ok=True)
+        # Written under a temporary name, renamed when complete: an
+        # interrupted conversion never leaves a truncated parquet file.
+        pth_final, pth_tgt = pth_tgt, str(pth_tgt) + '.part'
 
         enc_key = encoding.lower() if isinstance(encoding, str) else encoding
         if (not src_is_multiple_parquet
@@ -96,6 +142,7 @@ class DataPreparator(DataProcessor):
                 sep=sep,
                 memory_limit=memory_limit,
                 temp_directory=temp_directory)
+            os.replace(pth_tgt, pth_final)
             print('  -> Done')
             return
 
@@ -122,6 +169,7 @@ class DataPreparator(DataProcessor):
         
         if pqwriter:
             pqwriter.close()
+            os.replace(pth_tgt, pth_final)
         print('  -> Done')
 
     @staticmethod

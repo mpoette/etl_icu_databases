@@ -1,15 +1,17 @@
 """
-This code extracts the data from the MIMIC-IV dataset 
-('mimic_source_path' in paths.json).
+Step 1 for MIMIC-IV: extracts the data used by the pipeline.
 
-It creates a set of .parquet files at the specified path 
-('mimic' in paths.json). 
-Source of the tables:
-    * if 'mimic4_postgres' is set in paths.json, the tables are streamed from
-      the postgres database (database_processing/postgres_export.py). The
-      password is read by psql from %APPDATA%/postgresql/pgpass.conf or from
-      the PGPASSWORD environment variable, never from paths.json;
-    * otherwise the csv.gz files of 'mimic4_source_path' are converted.
+Source (sources.mimic4 in paths.json, see etl_config.py):
+    * "type": "files": the csv.gz files of the official release, in
+      "path" (folders hosp/ and icu/);
+    * "type": "postgres": a PostgreSQL database loaded with the MIMIC-IV
+      scripts (schemas mimiciv_hosp / mimiciv_icu). The tables are exported
+      by database_processing/postgres_export.py; the connection uses a libpq
+      service or environment variables, and the password comes from
+      pgpass.conf or PGPASSWORD, never from the configuration.
+
+Outputs: {data_path}/mimic4_data/raw_parquet/ (raw tables, written once)
+and the extracted tables in {data_path}/mimic4_data/.
 
 Approximate running time: 
     * raw_tables_to_parquet()  19min #only run once. csv.gz -> parquet with no data changes.

@@ -1,0 +1,30 @@
+# Dependencies of the ETL, managed with uv (https://docs.astral.sh/uv/).
+#   uv sync                      creates .venv from uv.lock (exact versions)
+#   uv run run_etl.py ...        runs the ETL in that environment
+# The same list is repeated in the header of run_etl.py (PEP 723), which
+# lets `uv run run_etl.py` work even without this file.
+# Versions tested: Python 3.11, polars 2.2, pandas 2.2.3, DuckDB 2.0.
+[project]
+name = "etl-icu-databases"
+version = "0.1.0"
+description = "OMOP CDM ETL for MIMIC-IV and AmsterdamUMCdb (per database and blended), adapted from BlendedICU"
+readme = "Readme.md"
+license = "MIT"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "polars>=2.2,<2.3",
+    "pandas>=2.2.3,<2.3",
+    "numpy>=2.0,<3",
+    "pyarrow>=17",
+    "duckdb>=1.1",
+    "natsort>=8.4",
+    "chardet>=5.2",
+]
+
+[project.optional-dependencies]
+# Figures and tables of the BlendedICU article (figures_and_tables/, plot/).
+figures = ["matplotlib>=3.8", "seaborn>=0.13"]
+
+[tool.uv]
+# The scripts are run from the repository: nothing to build or install.
+package = false
