@@ -288,6 +288,31 @@ Changes from BlendedICU
   measurements, shared state between successive OMOP converters, step 0
   overwriting the versioned list of drug names.
 
+- **Prediction targets** (DyPO-ICU: death or withdrawal of treatment,
+  without using the future):
+  * MIMIC-IV death = death **in the ICU** (`admissions.deathtime` before the
+    ICU `outtime` + `icu_death_tolerance_hours`, 6 h by default in
+    `config.json`), stay by stay. It was `hospital_expire_flag`, a death
+    anywhere in the hospital, shared by every ICU stay of the admission and
+    dated at ICU discharge. AmsterdamUMCdb already counts deaths in the ICU
+    only (`destination == 'Overleden'`). The former flag is kept in the
+    labels as `hospital_mortality`.
+  * AmsterdamUMCdb treatment limitation ("Beleid", listitems 10673): first
+    level II or III = limitation, first level III = withdrawal, timed at
+    `registeredat` (`AmsterdamPreparator.gen_treatment_limitation`, step 1).
+    Written to `OBSERVATION` with `observation_concept_id` 0 and
+    `observation_source_value` `limitation_therapeutique` /
+    `arret_therapeutique`, `observation_datetime` = ICU admission + delay.
+    No equivalent is extracted from MIMIC-IV yet.
+  * Every stay starts on 2000-01-01, so the real years of admission are kept
+    in `OBSERVATION` (`observation_source_value` `admission_year_group`,
+    `value_as_string`; MIMIC-IV: `anchor_year_group` shifted to the year of
+    the stay, AmsterdamUMCdb: `admissionyeargroup`), and the order of the
+    stays of a patient in `VISIT_OCCURRENCE.preceding_visit_occurrence_id`.
+  * Tests on invented data: `uv run python tests/test_target_fixes.py`.
+  * `upper_los` in `config.json` is read but not applied
+    (`harmonize_los` is never called): the stays are not cut at 14 days.
+
 Limitations: only MIMIC-IV and AmsterdamUMCdb were migrated and tested (the
 eICU, HiRID and MIMIC-III scripts are as in BlendedICU, files only);
 `DRUG_EXPOSURE` is still disabled, as in BlendedICU; the AmsterdamUMCdb path

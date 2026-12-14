@@ -34,6 +34,7 @@ class AmsterdamPreparator(DataPreparator):
         self.ts_savepath = f'{self.savepath}/numericitems.parquet'
         self.listitems_savepath = f'{self.savepath}/listitems.parquet'
         self.gcs_savepath = f'{self.savepath}/glasgow_coma_scores.parquet'
+        self.limitation_savepath = f'{self.savepath}/treatment_limitation.parquet'
         self.col_los = 'lengthofstay'
         self.unit_los = 'hour'
 
@@ -101,6 +102,45 @@ class AmsterdamPreparator(DataPreparator):
                                         )
         med = self.nmp.run()
         return self.save(med, self.med_savepath)
+
+    # Treatment limitation ("Beleid", listitems 10673): level II = limitation,
+    # level III = withdrawal of treatment. Same rule as the DyPO-ICU
+    # Amsterdam script (lim = first II or III, arret = first III), timed at
+    # the registration of the decision (registeredat).
+    BELEID_ITEMID = 10673
+    BELEID_LIMITATION = ['II', 'III']
+    BELEID_WITHDRAWAL = ['III']
+
+    @classmethod
+    def treatment_limitation(cls, lf_listitems, lf_admissions):
+        """
+        One row per admission with a decision: hours from ICU admission to
+        the first limitation (lim_h) and to the first withdrawal (arret_h).
+        """
+        ms_in_an_hour = 3_600_000
+        lf = (lf_listitems
+              .filter(pl.col('itemid') == cls.BELEID_ITEMID)
+              .select('admissionid', 'value', 'registeredat')
+              .join(lf_admissions.select('admissionid', 'admittedat'),
+                    on='admissionid')
+              .with_columns(
+                  t=(pl.col('registeredat') - pl.col('admittedat')) / ms_in_an_hour))
+        return (lf.group_by('admissionid')
+                  .agg(lim_h=pl.col('t').filter(
+                           pl.col('value').is_in(cls.BELEID_LIMITATION)).min(),
+                       arret_h=pl.col('t').filter(
+                           pl.col('value').is_in(cls.BELEID_WITHDRAWAL)).min())
+                  .filter(pl.col('lim_h').is_not_null()
+                          | pl.col('arret_h').is_not_null()))
+
+    def gen_treatment_limitation(self):
+        print('Treatment limitation (Beleid)...')
+        lf = self.treatment_limitation(pl.scan_parquet(self.listitems_parquet_pth),
+                                       pl.scan_parquet(self.admission_parquet_pth))
+        df = lf.collect(engine="streaming")
+        print(f'   admissions with a limitation: {df["lim_h"].is_not_null().sum()} | '
+              f'with a withdrawal: {df["arret_h"].is_not_null().sum()}')
+        return self.save(df, self.limitation_savepath)
 
     # itemids used by _compute_gcs (eye, motor, verbal).
     GCS_EYE_ITEMIDS = [6732, 13077, 14470, 16628, 19635, 19638]

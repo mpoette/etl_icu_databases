@@ -3,6 +3,8 @@
                  "value": 0.208},
     "upper_los":{"info": "maximum duration (in days) for the timeseries data of an icu stay. This will also clip the length of stay in the labels table.",
                  "value": 14},
+    "icu_death_tolerance_hours":{"info": "MIMIC-IV: a stay is counted as a death in the ICU when admissions.deathtime is before the ICU outtime plus this number of hours (deaths later on the ward are not counted, as in AmsterdamUMCdb).",
+                          "value": 6},
     "preadm_anteriority":{"info": "Length (in days) for which pre-admission timeseries should be included",
                           "value": 12},
     "drug_exposure_time": {"info": "Duration of drug exposures (in hours) patients will be considered exposed to a drug until 'drug_exposure_time' after administration. ",
