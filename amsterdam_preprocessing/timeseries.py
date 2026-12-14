@@ -76,7 +76,7 @@ class amsterdamTSP(TimeseriesProcessor):
             self.ts_chunk = (self.filter_tables(lf_ts,
                                                 kept_variables=self.kept_ts,
                                                 kept_stays=stays)
-                             .collect(streaming=True
+                             .collect(engine="streaming"
                                       ))
             
             self.med_formatted_chunk = (self.filter_tables(lf_med_formatted,

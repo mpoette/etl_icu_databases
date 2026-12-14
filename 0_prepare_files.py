@@ -12,6 +12,7 @@ The medication_mapping module searches the labels in the source databases
 and creates a json file listing all labels associated to an ingredient for each
 source database.
 '''
+import resource_limits  # noqa: F401  (must come before polars)
 import json
 
 from omopize.omop_medications import OMOP_Medications
@@ -28,11 +29,8 @@ om = OMOP_Medications(pth_dic)
 ingredient_to_drug = om.run()
 
 mm = MedicationMapping(pth_dic,
-                       datasets=['hirid', 
-                                 'amsterdam',
-                                 'mimic4',
-                                 'mimic3',
-                                 'eicu'])
+                       datasets=['amsterdam',
+                                 'mimic4'])
 
 medication_json = mm.run(load_drugnames=False, fname='medications.json')
 

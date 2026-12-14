@@ -49,6 +49,19 @@ class DataPreparator(DataProcessor):
             raise ValueError('Run gen_labels first !')
 
 
+    # Encodings that DuckDB's CSV reader handles natively.
+    _DUCKDB_ENCODINGS = {None: 'utf-8',
+                         'utf-8': 'utf-8',
+                         'utf8': 'utf-8',
+                         'iso-8859-1': 'latin-1',
+                         'latin-1': 'latin-1',
+                         'latin1': 'latin-1'}
+
+    # pandas dtypes used in astype_dic -> DuckDB types.
+    _DUCKDB_TYPES = {str: 'VARCHAR',
+                     float: 'DOUBLE',
+                     int: 'BIGINT'}
+
     @staticmethod
     def write_as_parquet(pth_src,
                          pth_tgt,
@@ -56,10 +69,38 @@ class DataPreparator(DataProcessor):
                          chunksize=1e8,
                          encoding=None,
                          sep=',',
-                         src_is_multiple_parquet=False):
+                         src_is_multiple_parquet=False,
+                         memory_limit=None,
+                         temp_directory=None):
+        """
+        Converts a (possibly gzipped) csv file to parquet.
+        memory_limit defaults to duckdb_memory_limit in config.json.
+
+        DuckDB is used whenever possible: it streams the file with a bounded
+        memory footprint (`memory_limit`) and spills to `temp_directory` if
+        needed. The former pandas implementation (chunks of `chunksize` rows)
+        is kept as a fallback for multi-parquet sources and for encodings that
+        DuckDB does not support (e.g. 'unicode_escape' for HiRID).
+        """
         print(f'Writing {pth_tgt}')
         Path(pth_tgt).parent.mkdir(exist_ok=True)
-        
+
+        enc_key = encoding.lower() if isinstance(encoding, str) else encoding
+        if (not src_is_multiple_parquet
+                and enc_key in DataPreparator._DUCKDB_ENCODINGS):
+            DataPreparator._write_as_parquet_duckdb(
+                pth_src,
+                pth_tgt,
+                astype_dic=astype_dic,
+                encoding=DataPreparator._DUCKDB_ENCODINGS[enc_key],
+                sep=sep,
+                memory_limit=memory_limit,
+                temp_directory=temp_directory)
+            print('  -> Done')
+            return
+
+        pqwriter = None
+
         def _read_chunks(pth_src, src_is_multiple_parquet):
             if src_is_multiple_parquet:
                 return (pl.read_parquet(pth).to_pandas() for pth in Path(pth_src).iterdir())
@@ -82,6 +123,62 @@ class DataPreparator(DataProcessor):
         if pqwriter:
             pqwriter.close()
         print('  -> Done')
+
+    @staticmethod
+    def _write_as_parquet_duckdb(pth_src,
+                                 pth_tgt,
+                                 astype_dic={},
+                                 encoding='utf-8',
+                                 sep=',',
+                                 memory_limit=None,
+                                 temp_directory=None):
+        """
+        Streams a csv(.gz) file to parquet with DuckDB.
+
+        Type inference mimics the former pandas behaviour: only integers,
+        floats and strings are inferred, so that dates stay as strings and
+        the existing `.str.to_datetime()` calls keep working. The whole file
+        is sampled (sample_size=-1) so that a late value cannot contradict
+        the inferred type.
+        """
+        import duckdb
+        import resource_limits
+
+        if memory_limit is None:
+            memory_limit = resource_limits.DUCKDB_MEMORY_LIMIT
+
+        if temp_directory is None:
+            temp_directory = str(Path(pth_tgt).parent / 'duckdb_tmp')
+        Path(temp_directory).mkdir(parents=True, exist_ok=True)
+
+        def _quote(s):
+            return "'" + str(s).replace("'", "''") + "'"
+
+        # astype_dic is shared between several files: keep only the columns
+        # present in this one (DuckDB rejects unknown columns).
+        header = pd.read_csv(pth_src, sep=sep, nrows=0, encoding=encoding).columns
+        types = {col: DataPreparator._DUCKDB_TYPES.get(dtype, 'VARCHAR')
+                 for col, dtype in astype_dic.items() if col in header}
+        read_opts = [f"delim={_quote(sep)}",
+                     "header=true",
+                     f"encoding={_quote(encoding)}",
+                     "sample_size=-1",
+                     "auto_type_candidates=['BIGINT', 'DOUBLE', 'VARCHAR']"]
+        if types:
+            types_sql = ', '.join(f'{_quote(c)}: {_quote(t)}'
+                                  for c, t in types.items())
+            read_opts.append(f'types={{{types_sql}}}')
+
+        con = duckdb.connect()
+        try:
+            con.execute(f"SET memory_limit={_quote(memory_limit)}")
+            con.execute(f"SET threads={int(resource_limits.DUCKDB_THREADS)}")
+            con.execute(f"SET temp_directory={_quote(Path(temp_directory).as_posix())}")
+            con.execute(f"""COPY (SELECT * FROM read_csv({_quote(Path(pth_src).as_posix())},
+                                                         {', '.join(read_opts)}))
+                            TO {_quote(Path(pth_tgt).as_posix())} (FORMAT parquet)""")
+        finally:
+            con.close()
 
     def split_and_save_chunks(self, df, savepath):
         self.chunk_idx = 0
@@ -123,8 +220,10 @@ class DataPreparator(DataProcessor):
         
         def _map_itemids(lf, itemid_label, id_mapping):
             if itemid_label:
+                # Unmapped ids are kept (as strings), like polars 0.20's replace.
+                str_mapping = {str(k): v for k, v in id_mapping.items()}
                 return lf.with_columns(
-                    pl.col(itemid_label).replace(id_mapping).alias(col_variable)
+                    pl.col(itemid_label).cast(pl.String).replace(str_mapping).alias(col_variable)
                     )
             return lf
         
@@ -164,7 +263,9 @@ class DataPreparator(DataProcessor):
         
         def _keepvars(lf, col_variable, keepvars=None):
             if keepvars is not None:
-                return lf.filter(pl.col(col_variable).is_in(keepvars))
+                if isinstance(keepvars, pl.DataFrame):
+                    keepvars = keepvars.to_series()
+                return lf.filter(pl.col(col_variable).is_in(list(keepvars)))
 
             return lf
         
@@ -187,11 +288,12 @@ class DataPreparator(DataProcessor):
         
         labels = self.labels.lazy()
         
-        if not labels.columns:
+        labels_columns = labels.collect_schema().names()
+        if not labels_columns:
             raise RuntimeError('labels is empty.')
         
-        selec_cols = list({col for col in [col_mergestayid, self.col_stayid, self.col_los, col_intime]
-                         if col in labels.columns})
+        selec_cols = list(dict.fromkeys(col for col in [col_mergestayid, self.col_stayid, self.col_los, col_intime]
+                                        if col in labels_columns))
         
         dropcols = [col_offset] if (col_offset!=self.col_offset) and (col_offset is not None) else []
 

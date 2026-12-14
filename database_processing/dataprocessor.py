@@ -205,7 +205,7 @@ class DataProcessor:
         """
         Path(savepath).parent.mkdir(parents=True, exist_ok=True)
 
-        if isinstance(df, pl.lazyframe.frame.LazyFrame):
+        if isinstance(df, pl.LazyFrame):
             if verbose:
                 print(f' --> Sinking {savepath}', end=" ")
             try:
@@ -213,12 +213,12 @@ class DataProcessor:
                 print('done')
                 return df
             except pl.exceptions.InvalidOperationError as e:
-                print(f'/!\ Sinking failed. \n{e}\n       ---> Collecting...',
+                print(f'/!\\ Sinking failed. \n{e}\n       ---> Collecting...',
                       end=" ")
-                df = df.collect()
+                df = df.collect(engine='streaming')
                 print('done.')
-        
-        if isinstance(df, pl.dataframe.frame.DataFrame):
+
+        if isinstance(df, pl.DataFrame):
             print(f' --> pl.writing {savepath}', end=" ")
             df.write_parquet(savepath)
             print('done.')

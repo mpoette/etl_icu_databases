@@ -5,6 +5,7 @@ Note that this produces the 'raw' data of the BlendedICU dataset.
 The preprocessed BlendedICU dataset will then be obtained with 3_blendedICU.py
 Approximate running time: 2min
 """
+import resource_limits  # noqa: F401  (must come before polars)
 from amsterdam_preprocessing.timeseries import amsterdamTSP
 from amsterdam_preprocessing.flat_and_labels import Ams_FLProcessor
 

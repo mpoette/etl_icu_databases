@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pandas as pd
+import polars as pl
 
 class OMOP_Medications:
     def __init__(self, pth_dic, ingredients=None):
@@ -12,28 +13,57 @@ class OMOP_Medications:
         self.savedir = pth_dic['medication_mapping_files']
         self.savepath = self.savedir+'ohdsi_icu_medications.csv'
         
-        self.concept = self._load_concept()
-        self.relations = self._load_concept_relationship()
-        
         self.ingredients = self._get_ingredients(ingredients)
 
         self._check_unique_ingredients()
 
+        self.relations = self._load_concept_relationship()
+        self.concept = self._load_concept()
+
+    def _load_concept_relationship(self):
+        '''
+        Only the 'Has brand name' relationships whose first concept is one
+        of the ingredients are loaded (lazy scan, filtered before collect).
+        '''
+        print('Loading CONCEPT_RELATIONSHIP table...')
+        concept_pth = self.pth_to_voc+'CONCEPT.parquet'
+        relationship_pth = self.pth_to_voc+'CONCEPT_RELATIONSHIP.parquet'
+        ingredient_ids = (pl.scan_parquet(concept_pth)
+                          .filter(pl.col('concept_name').is_in(self.ingredients))
+                          .select('concept_id'))
+        concept_relationship = (pl.scan_parquet(relationship_pth)
+                                .select('concept_id_1',
+                                        'concept_id_2',
+                                        'relationship_id')
+                                .filter(pl.col('relationship_id') == 'Has brand name')
+                                .join(ingredient_ids,
+                                      left_on='concept_id_1',
+                                      right_on='concept_id',
+                                      how='semi')
+                                .collect()
+                                .to_pandas())
+        return concept_relationship
+
     def _load_concept(self):
+        '''
+        Loads the concepts that run() needs: the ingredients and the drugs
+        found in self.relations. Indexed by concept_id.
+        '''
         print('Loading CONCEPT table...')
         concept_pth = self.pth_to_voc+'CONCEPT.parquet'
-        concept = pd.read_parquet(concept_pth,
-                                  columns=['concept_id', 'concept_name'])
+        needed_ids = pl.Series(
+            pd.concat([self.relations.concept_id_1,
+                       self.relations.concept_id_2]).unique()
+            ).cast(pl.Int64)
+        concept = (pl.scan_parquet(concept_pth)
+                   .select('concept_id', 'concept_name')
+                   .with_columns(pl.col('concept_id').cast(pl.Int64))
+                   .filter(pl.col('concept_name').is_in(self.ingredients)
+                           | pl.col('concept_id').is_in(needed_ids.to_list()))
+                   .collect()
+                   .to_pandas()
+                   .set_index('concept_id'))
         return concept
-    
-    def _load_concept_relationship(self):
-        print('Loading CONCEPT_RELATIONSHIP table...')
-        relationship_pth = self.pth_to_voc+'CONCEPT_RELATIONSHIP.parquet'
-        concept_relationship = pd.read_parquet(relationship_pth,
-                                               columns=['concept_id_1',
-                                                        'concept_id_2',
-                                                        'relationship_id'])
-        return concept_relationship
     
     
     def _get_ingredients(self, ingredients):

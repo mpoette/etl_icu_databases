@@ -10,31 +10,77 @@ import polars as pl
 from blended_preprocessing.timeseries import blendedicuTSP
 from omop_cdm import cdm
 
+# concept_ids written to the CONCEPT table (see OMOP_converter._concept_table).
+CONCEPT_IDS_MISC = [
+    32037,
+    9203,
+    4021813,
+    44818518,
+    38000280,
+    43542358,
+    4318944,
+    40481392,
+    4149943,
+    4305366,
+    763903,
+    4148496,
+    4160026,
+    4330427,
+    4320169,
+    4330442,
+    ]
+
+CONCEPT_IDS_FLAT = [
+    4265453,  # age
+    ]
+
+CONCEPT_IDS_OBS = {
+    'raw_height': 607590,
+    'raw_weight': 4099154
+    }
+
 
 class OMOP_converter(blendedicuTSP):
     def __init__(self,
                  initialize_tables=False,
                  ts_pths=None,
-                 med_pths=None):
-        
+                 med_pths=None,
+                 source_dataset=None,
+                 savedir=None):
+        """
+        source_dataset: None for the blended OMOP database (all source
+            databases), or the name of one source database (e.g. 'mimic4')
+            to write an OMOP database restricted to its stays.
+        savedir: output directory. Defaults to
+            {omop_output_path}/{source_dataset or 'blended'}/ when
+            'omop_output_path' is set in paths.json, else to the former
+            {blended_data}/OMOP-CDM/.
+        """
         super().__init__()
         self.schemas = cdm.schemas
+        # Private copies of the empty CDM tables: several tables are filled in
+        # place, and cdm.tables is shared by every converter of the process.
+        self.cdm_tables = {name: table.copy() for name, table in cdm.tables.items()}
         self.tables_initialized = False
         self.data_pth = self.savepath
+        self.source_dataset = source_dataset
         self.ref_date = datetime(year=2000, month=1, day=1)
-        self.pl_ref_date = pl.datetime(year=2023, month=1, day=1)
+        # Same origin of times as the visits (visit_start_datetime = ref_date).
+        self.pl_ref_date = pl.lit(self.ref_date, dtype=pl.Datetime('us'))
         self.end_date = datetime(year=2099, month=12, day=31)
         self.adm_measuredat = self.flat_hr_from_adm.total_seconds()
         self.admission_data_datetime = (self.ref_date + pd.Timedelta(self.adm_measuredat, unit='second'))
         self.omop_concept = self._get_omop_concept()
-        self.savedir = f'{self.data_pth}/OMOP-CDM/'
-        Path(self.savedir).mkdir(exist_ok=True)
+        self.savedir = self._get_savedir(savedir)
+        Path(self.savedir).mkdir(exist_ok=True, parents=True)
         
         self.labels = self._load_labels()
         self.diagnoses = self._load_diagnoses()
                 
         self.lf_ts = pl.scan_parquet(self.dir_long_timeseries+'*.parquet')
         self.lf_med = pl.scan_parquet(self.dir_long_medication+'*.parquet')
+        if source_dataset is not None:
+            self._restrict_to_source_dataset(source_dataset)
         
         self.visit_concept_ids = {
             'emergency': 9203,  # Visit
@@ -66,6 +112,38 @@ class OMOP_converter(blendedicuTSP):
         
         if initialize_tables:
             self._initialize_tables()
+
+    def _get_savedir(self, savedir):
+        if savedir is not None:
+            return savedir.rstrip('/') + '/'
+        output_pth = self.pth_dic.get('omop_output_path')
+        if output_pth is None:
+            return f'{self.data_pth}/OMOP-CDM/'
+        return f"{output_pth.rstrip('/')}/{self.source_dataset or 'blended'}/"
+
+    def _restrict_to_source_dataset(self, source_dataset):
+        """Keeps only the stays of one source database."""
+        print(f'Restricting the OMOP conversion to {source_dataset}')
+        self.labels = (self.labels
+                       .loc[self.labels.source_dataset == source_dataset]
+                       .reset_index(drop=True))
+        if 'source_dataset' in self.diagnoses.columns:
+            self.diagnoses = (self.diagnoses
+                              .loc[self.diagnoses.source_dataset == source_dataset]
+                              .reset_index(drop=True))
+        prefix = f'{source_dataset}-'
+        self.lf_ts = self.lf_ts.filter(pl.col('patient').str.starts_with(prefix))
+        self.lf_med = self.lf_med.filter(pl.col('patient').str.starts_with(prefix))
+
+    def _cdm_select(self, lf, table):
+        """
+        Selects the columns of a CDM table, in order, with their dtypes;
+        columns missing from lf are added as nulls.
+        """
+        names = lf.collect_schema().names()
+        return lf.select(
+            (pl.col(col) if col in names else pl.lit(None)).cast(dtype).alias(col)
+            for col, dtype in self.schemas[table].items())
 
     def _mapping_unit_code_concept(self):
         return (self.omop_concept
@@ -111,19 +189,42 @@ class OMOP_converter(blendedicuTSP):
         self.tables_initialized = True
         
     def _get_omop_concept(self):
+        """
+        Loads the subset of CONCEPT used by the converter, indexed by
+        concept_id: the concept_ids listed in _concept_table, the unit
+        concepts, all UCUM concepts (_mapping_unit_code_concept) and the
+        concepts named after a kept medication.
+        The vocabulary is scanned lazily and filtered before collection
+        instead of loading millions of rows in pandas.
+        """
         pth_concept_table = fr'{self.aux_pth}OMOP_vocabulary/CONCEPT.parquet'
-        return pd.read_parquet(pth_concept_table,
-                               columns=['concept_name',
-                                        'concept_code',
-                                        'domain_id',
-                                        'vocabulary_id',
-                                        'concept_class_id',
-                                        'standard_concept'])
+        needed_ids = (CONCEPT_IDS_MISC
+                      + CONCEPT_IDS_FLAT
+                      + list(CONCEPT_IDS_OBS.values())
+                      + self.cols.concept_id.dropna().astype(int).to_list()
+                      + [int(v) for v in self._get_unit_mapping().values()
+                         if pd.notna(v)])
+        return (pl.scan_parquet(pth_concept_table)
+                .select('concept_id',
+                        'concept_name',
+                        'concept_code',
+                        'domain_id',
+                        'vocabulary_id',
+                        'concept_class_id',
+                        'standard_concept')
+                .with_columns(pl.col('concept_id').cast(pl.Int64),
+                              pl.col('concept_code').cast(pl.String))
+                .filter(pl.col('concept_id').is_in(needed_ids)
+                        | (pl.col('vocabulary_id') == 'UCUM')
+                        | pl.col('concept_name').is_in(list(self.kept_med)))
+                .collect()
+                .to_pandas()
+                .set_index('concept_id'))
 
         
     def condition_occurrence_table(self):
         
-        condition_occurrence = cdm.tables['CONDITION_OCCURRENCE']
+        condition_occurrence = self.cdm_tables['CONDITION_OCCURRENCE']
         
         self.condition_occurrence = condition_occurrence.assign(
             person_id=self.diagnoses.uniquepid.map(self.person_id_mapper),
@@ -152,7 +253,7 @@ class OMOP_converter(blendedicuTSP):
                                           ts_mapping,
                                           self.concept_ids_obs])
         print('Source_to_concept_map table...')
-        self.source_to_concept_map = cdm.tables['SOURCE_TO_CONCEPT_MAP']
+        self.source_to_concept_map = self.cdm_tables['SOURCE_TO_CONCEPT_MAP']
         self.source_to_concept_map['source_code'] = self.concept_mapping.index
         self.source_to_concept_map['source_concept_id'] = 0
         self.source_to_concept_map['target_concept_id'] = self.concept_mapping.values
@@ -198,7 +299,7 @@ class OMOP_converter(blendedicuTSP):
     
     def person_table(self):
         print('Person table...')
-        person = cdm.tables['PERSON']
+        person = self.cdm_tables['PERSON']
         person_labels = self.labels.drop_duplicates(subset='uniquepid').reset_index()
         person['gender_concept_id'] = person_labels.sex.map({1: 8507,
                                                              0: 8532})
@@ -231,7 +332,7 @@ class OMOP_converter(blendedicuTSP):
         
     def visit_occurrence_table(self):
         print('Visit Occurrence...')
-        visit_occurrence = cdm.tables['VISIT_OCCURRENCE'].copy()
+        visit_occurrence = self.cdm_tables['VISIT_OCCURRENCE'].copy()
 
         visit_occurrence['_source_person_id'] = self.labels.uniquepid
         visit_occurrence['_source_visit_id'] = self.labels.patient
@@ -270,7 +371,7 @@ class OMOP_converter(blendedicuTSP):
         print('Death table...')
         self.death_labels = self.labels.loc[self.labels.mortality == 1]
 
-        self.death = cdm.tables['DEATH']
+        self.death = self.cdm_tables['DEATH']
         self.death['person_id'] = self.death_labels.index.map(self.visit_occurrence.person_id)
         self.death.index = self.death_labels.index
         death_datetimes = self.ref_date + self.death_labels.lengthofstay
@@ -286,24 +387,40 @@ class OMOP_converter(blendedicuTSP):
         if not self.tables_initialized:
             self._initialize_tables()
         
-        mapping_person_id =self.person_id_mapper.to_dict()
+        # 'patient' is the visit source value: person_id is found through
+        # the visit (person_id_mapper is indexed by the person source value).
+        mapping_person_id = self._visit_to_person_mapping()
         mapping_visit_id = self.visit_mapper.to_dict()
-        mapping_concept_id =self.concept_mapping.to_dict()
+        mapping_concept_id = self.concept_mapping.to_dict()
+        unit_mapping = {k: int(v) for k, v in self.unit_mapping.items() if pd.notna(v)}
+        # Non-numeric variables (e.g. ventilator_mode) have no meaningful
+        # value_as_number: their source values are codes or text.
+        non_numeric = self.ts_variables.loc[self.ts_variables.is_numeric == 0, 'blended'].to_list()
         
         lf = ( self.lf_ts
+                .filter(~pl.col('variable').is_in(non_numeric))
                 .with_columns(
-                    self.hash('measurement_id'),
-                    pl.col('patient').replace(mapping_person_id, default=0).alias('person_id'),
-                    pl.col('patient').replace(mapping_visit_id, default=0).alias('visit_occurrence_id'),
-                    pl.col('variable').replace(mapping_concept_id, default=0).alias('measurement_concept_id'),
-                    (self.pl_ref_date+pl.duration(seconds=pl.col('time'))).alias('measurement_datetime'),
-                    pl.col('variable').replace(self.unit_mapping, default=0).alias('unit_concept_id'),
+                    self._hash('measurement_id'),
+                    pl.col('patient').replace_strict(mapping_person_id, default=0, return_dtype=pl.Int64).alias('person_id'),
+                    pl.col('patient').replace_strict(mapping_visit_id, default=0, return_dtype=pl.Int64).alias('visit_occurrence_id'),
+                    pl.col('variable').replace_strict(mapping_concept_id, default=0, return_dtype=pl.Int64).alias('measurement_concept_id'),
+                    (self.pl_ref_date + pl.col('time')).alias('measurement_datetime'),
+                    (self.pl_ref_date + pl.col('time')).cast(pl.Date).alias('measurement_date'),
+                    pl.col('variable').replace_strict(unit_mapping, default=0, return_dtype=pl.Int64).alias('unit_concept_id'),
+                    pl.col('time').dt.total_seconds().alias('time'),
+                    pl.col('patient').alias('visit_source_value'),
                     )
               .rename({'variable': 'measurement_source_value',
-                      'value': 'value_as_number'}))
+                      'value': 'value_as_number'})
+              .pipe(self._cdm_select, 'measurement'))
         
-        lf = pl.concat([lf, pl.LazyFrame(schema=self.schemas['measurement'])])
-        self.save(lf, self.savedir+'/MEASUREMENT.parquet')
+        self.save(lf, self.savedir+'MEASUREMENT.parquet')
+
+    def _visit_to_person_mapping(self):
+        return (self.visit_occurrence[['person_id', 'visit_source_value']]
+                .set_index('visit_source_value')
+                .person_id
+                .to_dict())
 
 
     def _add_observation(self, breaks, column, concept_id, unit_concept_id):
@@ -326,7 +443,7 @@ class OMOP_converter(blendedicuTSP):
 
     def observation_table(self):
         print('Observation table...')
-        self.observation = cdm.tables['OBSERVATION']
+        self.observation = self.cdm_tables['OBSERVATION']
         age_breaks = np.arange(0, 100, 5)
         weight_breaks = [-np.inf]+np.arange(30, 150, 5).tolist()+[np.inf]
         height_breaks = [-np.inf]+np.arange(120, 210, 5).tolist()+[np.inf]
@@ -337,7 +454,7 @@ class OMOP_converter(blendedicuTSP):
                               unit_concept_id=9448)
         self._add_observation(weight_breaks,
                               column='raw_weight',
-                              concept_id=3711521,
+                              concept_id=4099154,  # 'Body weight', in INDICATE set 275
                               unit_concept_id=9529)
         self._add_observation(height_breaks,
                               column='raw_height',
@@ -354,7 +471,10 @@ class OMOP_converter(blendedicuTSP):
 
     @staticmethod
     def _hash(alias):
-        return pl.concat_str(pl.all().replace(None, ''), separator='|').hash().reinterpret(signed=True).abs().alias(alias)
+        # Hash of all the columns of the row. A struct hash handles every
+        # dtype (durations, dates...) and nulls, unlike a string concat.
+        return (pl.struct(pl.all()).hash()
+                .reinterpret(signed=True).abs().alias(alias))
 
     def drug_exposure_table(self):
         raise UserWarning('dosage is not fully omop-ized, it is advised to check the data carefully before using.')
@@ -369,17 +489,17 @@ class OMOP_converter(blendedicuTSP):
 
         col_expr = [pl.lit(None).cast(dtype).alias(col)
                     for col, dtype in self.schemas['drug_exposure'].items()
-                    if col not in lf.columns]
+                    if col not in lf.collect_schema().names()]
 
         df = (lf
               .with_columns(
                   col_expr
                   )
               .with_columns(
-                  self.hash('drug_exposure_id'),
-                  pl.col('patient').replace(mapping_person_id, default=None).cast(pl.Int64).alias('person_id'),
-                  pl.col('patient').replace(mapping_visit_id, default=None).alias('visit_concept_id'),
-                  pl.col('variable').replace(mapping_concept_id, default=0).cast(pl.Int32).alias('drug_concept_id'),
+                  self._hash('drug_exposure_id'),
+                  pl.col('patient').replace_strict(self._visit_to_person_mapping(), default=None, return_dtype=pl.Int64).alias('person_id'),
+                  pl.col('patient').replace_strict(mapping_visit_id, default=None, return_dtype=pl.Int64).alias('visit_occurrence_id'),
+                  pl.col('variable').replace_strict(mapping_concept_id, default=0, return_dtype=pl.Int64).cast(pl.Int32).alias('drug_concept_id'),
                   (self.pl_ref_date+ pl.col('start')).alias('drug_exposure_start_datetime'),
                   (self.pl_ref_date+ pl.col('start')).cast(pl.Date).alias('drug_exposure_start_date'),
                   (self.pl_ref_date+ pl.col('end')).alias('drug_exposure_end_datetime'),
@@ -392,7 +512,7 @@ class OMOP_converter(blendedicuTSP):
               .drop('variable', 'start', 'end', 'patient', 'original_drugname',
                     'route', 'dose_unit')
               .rename({'dose': '_dose'})
-              ).collect(streaming=True)
+              ).collect(engine='streaming')
 
         self.drug_strength_units = (df.group_by('drug_concept_id')
                                     .agg(pl.col('dose_unit_source_value').mode().first().alias('_most_common_unit')))
@@ -412,7 +532,7 @@ class OMOP_converter(blendedicuTSP):
 
     def care_site_table(self):
         print('Care_site table...')
-        care_site = cdm.tables['CARE_SITE']
+        care_site = self.cdm_tables['CARE_SITE']
         self.labels['unit_type'] = self.labels['unit_type'].replace(self.unit_types)
         
         care_sites = (self.labels[['care_site', 'unit_type']]
@@ -433,23 +553,24 @@ class OMOP_converter(blendedicuTSP):
         self.care_site = care_site
 
     def observation_period_table(self):
-        mapping_person_id = self.visit_occurrence[['person_id', 'visit_source_value']].set_index('visit_source_value').person_id.to_dict()
+        if not self.tables_initialized:
+            self._initialize_tables()
+        mapping_person_id = self._visit_to_person_mapping()
 
         lf = (self.lf_ts
               .with_columns(
-                  pl.col('patient').replace(mapping_person_id).alias('person_id'),
-                  (self.pl_ref_date+pl.duration(seconds=pl.col('time'))).cast(pl.Date).alias('time'),
-                  
+                  pl.col('patient').replace_strict(mapping_person_id, default=None, return_dtype=pl.Int64).alias('person_id'),
+                  (self.pl_ref_date + pl.col('time')).cast(pl.Date).alias('time'),
                   )
               .group_by(["person_id"])
               .agg(pl.min('time').alias('observation_period_start_date'),
                    pl.max("time").alias('observation_period_end_date'))
               .with_columns(
                   pl.lit(32817).alias('period_type_concept_id'),
-                  self.hash('observation_period_id'),
+                  self._hash('observation_period_id'),
                   )
               )
-        self.save(lf, self.savedir+'/OBSERVATION_PERIOD.parquet')
+        self.save(lf, self.savedir+'OBSERVATION_PERIOD.parquet')
         
 
     def domain_table(self):
@@ -473,35 +594,13 @@ class OMOP_converter(blendedicuTSP):
         
     def _concept_table(self):
         print('Concept_table...')
-        concept = cdm.tables['CONCEPT']
+        concept = self.cdm_tables['CONCEPT']
 
-        concept_ids_misc = [
-            32037,
-            9203,
-            4021813,
-            44818518,
-            38000280,
-            43542358,
-            4318944,
-            40481392,
-            4149943,
-            4305366,
-            763903,
-            4148496,
-            4160026,
-            4330427,
-            4320169,
-            4330442,
-            ]
+        concept_ids_misc = CONCEPT_IDS_MISC
 
-        concept_ids_flat = [
-            4265453,  # age
-            ]
+        concept_ids_flat = CONCEPT_IDS_FLAT
 
-        self.concept_ids_obs = pd.Series({
-            'raw_height': 607590,
-            'raw_weight': 4099154
-            })
+        self.concept_ids_obs = pd.Series(CONCEPT_IDS_OBS)
 
         concept_ids_units = self.concept_unit.index.to_list()
         
@@ -538,7 +637,7 @@ class OMOP_converter(blendedicuTSP):
         lf = (self.drug_strength_units
               .with_columns(
                   pl.col('drug_concept_id').alias('ingredient_concept_id'),
-                  pl.col('_most_common_unit').replace(self.mapping_unit_code_concept, default=0).cast(pl.Int32).alias('amount_unit_concept_id')
+                  pl.col('_most_common_unit').replace_strict(self.mapping_unit_code_concept, default=0, return_dtype=pl.Int64).cast(pl.Int32).alias('amount_unit_concept_id')
                   )
               .drop('_most_common_unit'))
         
@@ -611,7 +710,9 @@ class OMOP_converter(blendedicuTSP):
 
         df_location = (pl.from_pandas(pd_location)
                        .with_columns(
-                           self._hash('location_id')
+                           # OMOP location_id is a 32-bit integer (CARE_SITE
+                           # and PERSON store it as int32): keep the hash in range.
+                           (self._hash('location_id') % 2_147_483_647).alias('location_id')
                            )
                        )
 
@@ -687,7 +788,7 @@ class OMOP_converter(blendedicuTSP):
         '''Creates empty parquet tables, except for measurement
         and drug_exposure which will be saved as multiple parquet.'''
         print('Initializing empty tables...')
-        for name, table in cdm.tables.items():
+        for name, table in self.cdm_tables.items():
             if name.lower() not in ['measurement',
                                     'drug_exposure',
                                     'drug_strength',

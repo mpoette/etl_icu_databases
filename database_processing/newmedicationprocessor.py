@@ -184,7 +184,7 @@ class NewMedicationProcessor(DataProcessor):
         lf = (lf
               .rename({self.col_med: 'original_drugname'})
               .with_columns(
-                  pl.col('original_drugname').replace(self.med_mapping, default=None).alias('label')
+                  pl.col('original_drugname').replace_strict(self.med_mapping, default=None, return_dtype=pl.String).alias('label')
                   )
               )
         return lf
@@ -207,7 +207,7 @@ class NewMedicationProcessor(DataProcessor):
     def _map_routes(self, lf):
 
         lf = lf.with_columns(
-            pl.col('route').replace(self.mapping_drug_route, default=None).cast(pl.Int32).alias('route_concept_id')
+            pl.col('route').replace_strict(self.mapping_drug_route, default=None, return_dtype=pl.String).cast(pl.Int32).alias('route_concept_id')
             )
         return lf
     

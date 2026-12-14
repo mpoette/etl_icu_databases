@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pandas as pd
 import polars as pl
 
 from database_processing.datapreparator import DataPreparator
@@ -102,11 +103,25 @@ class AmsterdamPreparator(DataPreparator):
         med = self.nmp.run()
         return self.save(med, self.med_savepath)
 
+    # itemids used by _compute_gcs (eye, motor, verbal).
+    GCS_EYE_ITEMIDS = [6732, 13077, 14470, 16628, 19635, 19638]
+    GCS_MOTOR_ITEMIDS = [6734, 13072, 14476, 16634, 19636, 19639]
+    GCS_VERBAL_ITEMIDS = [6735, 13066, 14482, 16640, 19637, 19640]
+
+    def _kept_timeseries_items(self):
+        """
+        Amsterdam item names listed in timeseries_variables.csv. Same list as
+        TimeseriesProcessor.kept_ts, which filters the data at step 2.
+        """
+        ts_variables = pd.read_csv(self.user_input_pth + 'timeseries_variables.csv',
+                                   sep=';')
+        return ts_variables['amsterdam'].dropna().to_list()
+
     def gen_listitems_timeseries(self):
         print('Listitems ts...')
         self.get_labels(lazy=True)
 
-        df_listitems = (pl.scan_parquet(self.listitems_parquet_pth)
+        lf_listitems = (pl.scan_parquet(self.listitems_parquet_pth)
                         .select('admissionid',
                                 'item',
                                 'itemid',
@@ -118,15 +133,23 @@ class AmsterdamPreparator(DataPreparator):
                               col_variable='item',
                               col_value='value',
                               unit_offset='millisecond',
-                              unit_los='hour')
-                        .collect())
-        
-        df_gcs = self._compute_gcs(df_listitems.to_pandas())
-        
-        df_listitems = df_listitems.drop('valueid', 'itemid')
-        
+                              unit_los='hour'))
+
+        # Only the GCS items are collected in memory to compute the score.
+        gcs_itemids = (self.GCS_EYE_ITEMIDS
+                       + self.GCS_MOTOR_ITEMIDS
+                       + self.GCS_VERBAL_ITEMIDS)
+        df_gcs_items = (lf_listitems
+                        .filter(pl.col('itemid').is_in(gcs_itemids))
+                        .select('admissionid', self.col_offset, 'valueid', 'itemid')
+                        .collect(engine="streaming")
+                        .to_pandas())
+
+        df_gcs = self._compute_gcs(df_gcs_items)
         self.save(df_gcs, self.gcs_savepath)
-        self.save(df_listitems, self.listitems_savepath)
+
+        # The full listitems table is streamed to disk.
+        self.save(lf_listitems.drop('valueid', 'itemid'), self.listitems_savepath)
 
     def _compute_gcs(self, df):
         """
@@ -136,9 +159,9 @@ class AmsterdamPreparator(DataPreparator):
         """
         df = df.set_index(["admissionid", self.col_offset])[['valueid', 'itemid']]
 
-        df_eye = df.loc[df.itemid.isin([6732, 13077, 14470, 16628, 19635, 19638]), :].copy()
-        df_motor = df.loc[df.itemid.isin([6734, 13072, 14476, 16634, 19636, 19639]), :].copy()
-        df_verbal = df.loc[df.itemid.isin([6735, 13066, 14482, 16640, 19637, 19640]), :].copy()
+        df_eye = df.loc[df.itemid.isin(self.GCS_EYE_ITEMIDS), :].copy()
+        df_motor = df.loc[df.itemid.isin(self.GCS_MOTOR_ITEMIDS), :].copy()
+        df_verbal = df.loc[df.itemid.isin(self.GCS_VERBAL_ITEMIDS), :].copy()
 
         df_eye.loc[df_eye.itemid.isin([6732]), 'valueid'] = 5 - df_eye.loc[df_eye.itemid.isin([6732]), 'valueid']
         df_eye.loc[df_eye.itemid.isin([14470, 16628, 19635]), 'valueid'] -= 4
@@ -169,14 +192,16 @@ class AmsterdamPreparator(DataPreparator):
         print('numericitems...')
         self.get_labels(lazy=True)
 
-        df = (pl.scan_parquet(self.numericitems_parquet_pth)
+        # Only the items used at step 2 are kept, and the result is streamed
+        # to disk (sink_parquet) instead of being collected in memory.
+        lf = (pl.scan_parquet(self.numericitems_parquet_pth)
               .select('admissionid', 'item', 'value', 'measuredat')
               .pipe(self.pl_prepare_tstable,
+                    keepvars=self._kept_timeseries_items(),
                     col_offset='measuredat',
                     col_variable='item',
                     col_value='value',
                     unit_offset='millisecond',
-                    unit_los='hour')
-              .collect(streaming=True))
+                    unit_los='hour'))
 
-        self.save(df, self.ts_savepath)
+        self.save(lf, self.ts_savepath)

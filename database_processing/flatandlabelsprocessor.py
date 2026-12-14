@@ -75,7 +75,7 @@ class FlatAndLabelsProcessor(DataProcessor):
     def _get_patients_from_meds(self):
         lst = (pl.scan_parquet(self.dir_long_medication+'/*.parquet')
               .select(pl.col('patient').unique())
-              .collect(streaming=True)
+              .collect(engine="streaming")
               .to_pandas().patient.to_list())
         return lst
     '''

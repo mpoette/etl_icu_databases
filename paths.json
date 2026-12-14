@@ -8,5 +8,9 @@
   "auxillary_files": "Z:/BlendedICU/auxillary_files/",
   "vocabulary" : "Z:/BlendedICU/auxillary_files/OMOP_vocabulary/",
   "user_input" : "Z:BlendedICU/auxillary_files/user_input/",
-  "medication_mapping_files": "Z:BlendedICU/auxillary_files/medication_mapping_files/"
+  "medication_mapping_files": "Z:BlendedICU/auxillary_files/medication_mapping_files/",
+  "omop_output_path": "../omop_data/",
+  "mimic4_postgres": {"host": "localhost", "port": 5432, "dbname": "mimiciv",
+                      "psql": "C:/Program Files/PostgreSQL/16/bin/psql.exe",
+                      "schemas": {"icu": "mimiciv_icu", "hosp": "mimiciv_hosp"}}
 }

@@ -8,14 +8,12 @@ missing values imputation and clipping&normalization steps. All these steps
 are optional and customizable using the config.json file.
 """
 
+import resource_limits  # noqa: F401  (must come before polars)
 from blended_preprocessing.flat_and_labels import blended_FLProcessor
 from blended_preprocessing.diagnoses import blended_DiagProcessor
 
 flp = blended_FLProcessor(datasets=['mimic4',
-                                    'mimic3',
-                                    'hirid',
-                                    'amsterdam',
-                                    'eicu'])
+                                    'amsterdam'])
 flp.run_flat_and_labels()
 
 dp = blended_DiagProcessor(datasets=['mimic4'])

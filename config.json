@@ -22,5 +22,11 @@
     "FLAT_NORMALIZE": {"info": "whether processing should normalize flat variables.",
                      "value": 0},
     "FLAT_CLIP": {"info": "whether processing should clip outliers from the flat variables.",
-                     "value": 1}           
+                     "value": 1},
+    "polars_max_threads": {"info": "Maximum number of threads used by polars (POLARS_MAX_THREADS). Keep it below the number of logical CPUs to leave room for the rest of the machine.",
+                     "value": 6},
+    "duckdb_threads": {"info": "Number of threads used by DuckDB for the csv -> parquet conversions.",
+                     "value": 6},
+    "duckdb_memory_limit": {"info": "Memory limit of DuckDB for the csv -> parquet conversions. Above it, DuckDB spills to disk.",
+                     "value": "8GB"}
 }

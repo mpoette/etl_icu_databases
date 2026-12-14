@@ -1,5 +1,47 @@
-Welcome to the BlendedICU code repository
+etl_icu_databases — adapted from BlendedICU
 ===
+
+This repository is derived from the
+[BlendedICU code](https://github.com/USM-CHU-FGuyon/BlendedICU) (MIT License,
+copyright Matthieu Oliver, see `LICENSE`). Its git history is kept. It builds
+OMOP CDM versions of **MIMIC-IV** and **AmsterdamUMCdb**, one per database and
+one blended. The original README follows the list of changes.
+
+Main changes from upstream:
+
+- **Memory use**: CSV → parquet conversions with DuckDB (memory and thread
+  limits in `config.json`), lazy polars pipelines written with `sink_parquet`,
+  deduplication by patient bucket instead of a global `unique()`. Thread limits
+  are set by `resource_limits.py`, imported first by every numbered script.
+- **polars 2.x**: code migrated from polars 0.20 (`env.yml`: Python 3.11,
+  polars 2.2, pandas 2.2, duckdb).
+- **MIMIC-IV from PostgreSQL**: if `paths.json` contains `mimic4_postgres`,
+  step 1 exports the tables with `psql` (`database_processing/postgres_export.py`)
+  and checks row counts. The password is never stored in the repository: psql
+  reads it from `pgpass.conf` / `~/.pgpass` or `PGPASSWORD`.
+- **Outputs**: `omop_output_path` in `paths.json`; step 4 writes
+  `omop_data/blended/` and one folder per database (`omop_data/mimic4/`,
+  `omop_data/amsterdam/`).
+- **Vocabulary aligned with
+  [INDICATE](https://indicate-eu.github.io/data-dictionary/#/concept-sets)**:
+  concepts and units in `auxillary_files/user_input/timeseries_variables.csv`
+  were changed so that each concept belongs to its INDICATE concept set
+  (`indicate_concept_sets.csv`). Check with `python -m omopize.check_indicate`.
+- **Bug fixes**: `MEASUREMENT.person_id` always 0, measurement dates, int32
+  truncation of `location_id`, GCS motor/verbal swap, MIMIC glucose left in
+  mg/dL, wrong unit concepts, ventilator mode codes exported as numeric
+  measurements, shared state between successive OMOP converters.
+
+Only the MIMIC-IV and AmsterdamUMCdb paths were migrated and tested; eICU,
+HiRID and MIMIC-III scripts are as upstream. `DRUG_EXPOSURE` is still disabled.
+No patient data is included: access to MIMIC-IV and AmsterdamUMCdb requires
+your own credentialed access and data use agreement.
+
+Original README
+===
+
+Welcome to the BlendedICU code repository
+---
 This is the repository from [Introducing the BlendedICU dataset, the first harmonized, international intensive care dataset](https://www.sciencedirect.com/science/article/abs/pii/S153204642300223X)
 
 [ResearchGate link](https://www.researchgate.net/publication/374201062_Introducing_the_BlendedICU_dataset_the_first_harmonized_international_intensive_care_dataset) 

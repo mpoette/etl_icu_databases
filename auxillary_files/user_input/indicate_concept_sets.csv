@@ -1,0 +1,49 @@
+variable;indicate_cs_id;indicate_cs_name
+heart_rate;327;Heart rate
+invasive_systolic_blood_pressure;329;Systolic arterial pressure
+invasive_diastolic_blood_pressure;326;Diastolic arterial pressure
+invasive_mean_blood_pressure;328;Mean arterial pressure
+noninvasive_systolic_blood_pressure;329;Systolic arterial pressure
+noninvasive_diastolic_blood_pressure;326;Diastolic arterial pressure
+noninvasive_mean_blood_pressure;328;Mean arterial pressure
+O2_pulseoxymetry_saturation;333;Oxygen saturation (SpO2)
+O2_arterial_saturation;153;Oxygen saturation in arterial blood
+temperature;330;Body temperature
+respiratory_rate;332;Respiratory rate (RR)
+expiratory_tidal_volume;322;Tidal volume (Vt)
+plateau_pressure;320;Plateau pressure (Pplat)
+respiratory_rate_setting;332;Respiratory rate (RR)
+tidal_volume_setting;322;Tidal volume (Vt)
+FiO2;301;Fraction of inspired oxygen (FiO2)
+PEEP;318;Applied Positive End-Expiratory Pressure (PEEP)
+lactate;208;Lactate in venous blood
+blood_glucose;207;Glucose in blood
+magnesium;209;Magnesium in blood
+sodium;212;Sodium in blood
+creatinine;206;Creatinine in blood
+calcium;204;Calcium in blood
+chloride;205;Chloride in blood
+potassium;211;Potassium in blood
+PTT;172;aPTT in blood
+bilirubine;180;Total bilirubin in blood
+alanine_aminotransferase;174;Alanine aminotransferase in blood
+aspartate_aminotransferase;175;Aspartate aminotransferase in blood
+alkaline_phosphatase;173;Alkaline phosphatase in blood
+albumin;202;Albumin in blood
+phosphate;210;Phosphate in blood
+bicarbonate;203;Bicarbonate in blood
+blood_urea_nitrogen;213;Urea in blood
+pH;160;pH in arterial blood
+paO2;152;Oxygen partial pressure in arterial blood
+paCO2;151;Carbon dioxide partial pressure in arterial blood
+hemoglobin;194;Hemoglobin in blood
+white_blood_cells;195;Leukocytes in blood
+platelets;199;Platelets in blood
+urine_output;331;Urine output
+ventilator_mode;;
+glasgow_coma_score;8;Glasgow coma scale total
+glasgow_coma_score_eye;347;Glasgow coma scale eye opening
+glasgow_coma_score_motor;349;Glasgow coma scale motor response
+glasgow_coma_score_verbal;348;Glasgow coma scale verbal response
+raw_height;274;Body height
+raw_weight;275;Body weight

@@ -21,17 +21,23 @@ class mimic4Preparator(DataPreparator):
                  patients_pth):
         
         super().__init__(dataset='mimic4', col_stayid='stay_id')
-        self.chartevents_pth = self.source_pth + chartevents_pth
-        self.labevents_pth = self.source_pth + labevents_pth
-        self.d_labitems_pth = self.source_pth + d_labitems_pth
-        self.diagnoses_pth = self.source_pth + diagnoses_pth
-        self.admissions_pth = self.source_pth + admissions_pth
-        self.d_diagnoses_pth = self.source_pth + d_diagnoses_pth
-        self.d_items_pth = self.source_pth + d_items_pth
-        self.outputevents_pth = self.source_pth + outputevents_pth
-        self.icustays_pth = self.source_pth + icustays_pth
-        self.patients_pth = self.source_pth + patients_pth
-        self.inputevents_pth = self.source_pth + inputevents_pth
+        # No csv source path is needed when the tables come from postgres.
+        source_pth = self.source_pth or ''
+        self.table_pths = [chartevents_pth, labevents_pth, d_labitems_pth,
+                           admissions_pth, diagnoses_pth, d_diagnoses_pth,
+                           d_items_pth, inputevents_pth, outputevents_pth,
+                           icustays_pth, patients_pth]
+        self.chartevents_pth = source_pth + chartevents_pth
+        self.labevents_pth = source_pth + labevents_pth
+        self.d_labitems_pth = source_pth + d_labitems_pth
+        self.diagnoses_pth = source_pth + diagnoses_pth
+        self.admissions_pth = source_pth + admissions_pth
+        self.d_diagnoses_pth = source_pth + d_diagnoses_pth
+        self.d_items_pth = source_pth + d_items_pth
+        self.outputevents_pth = source_pth + outputevents_pth
+        self.icustays_pth = source_pth + icustays_pth
+        self.patients_pth = source_pth + patients_pth
+        self.inputevents_pth = source_pth + inputevents_pth
 
         self.diagnoses_parquet_pth = self.raw_as_parquet_pth + self._get_name_as_parquet(diagnoses_pth)
         self.outputevents_parquet_pth = self.raw_as_parquet_pth + self._get_name_as_parquet(outputevents_pth)
@@ -57,7 +63,11 @@ class mimic4Preparator(DataPreparator):
         Writes initial csv.gz files to parquet files. This operations 
         needs only to be done once and allows further methods to be 
         done laziy using polars.
+        If 'mimic4_postgres' is set in paths.json, the tables are read from
+        the postgres database instead (see raw_tables_to_parquet_from_postgres).
         """
+        if self.pth_dic.get('mimic4_postgres'):
+            return self.raw_tables_to_parquet_from_postgres()
         for i, src_pth in enumerate([
                 self.admissions_pth,
                 self.icustays_pth,
@@ -80,6 +90,27 @@ class mimic4Preparator(DataPreparator):
             self.write_as_parquet(src_pth, tgt)
 
 
+
+    def raw_tables_to_parquet_from_postgres(self, overwrite=False):
+        """
+        Streams the MIMIC-IV tables from postgres to parquet, with the same
+        file names and column types as the csv.gz conversion.
+        The table of each path is found from its folder ('icu/...' or
+        'hosp/...') and its name ('chartevents.csv.gz' -> chartevents).
+        Existing parquet files are kept unless overwrite is True.
+        """
+        from database_processing.postgres_export import pg_table_to_parquet
+
+        cfg = self.pth_dic['mimic4_postgres']
+        schemas = cfg.get('schemas', {'icu': 'mimiciv_icu', 'hosp': 'mimiciv_hosp'})
+        for pth in self.table_pths:
+            module = Path(pth.strip('/')).parts[0]
+            table = self._get_name_as_parquet(pth).removesuffix('.parquet')
+            tgt = self.raw_as_parquet_pth + self._get_name_as_parquet(pth)
+            if Path(tgt).is_file() and not overwrite:
+                print(f'{tgt} exists, skipped.')
+                continue
+            pg_table_to_parquet(cfg, schemas[module], table, tgt)
 
     def gen_icustays(self):
         
@@ -136,8 +167,10 @@ class mimic4Preparator(DataPreparator):
                 .cast({'itemid': pl.String})
                 .drop('measuretime', 'intime')
                 
-                .collect(streaming=True)
-                .pivot(index=['stay_id', 'charttime'], columns='itemid', values='valuenum')
+                .collect(engine="streaming")
+                # mean: the same item can be charted twice at the same time.
+                .pivot(on='itemid', index=['stay_id', 'charttime'], values='valuenum',
+                       aggregate_function='mean')
                 .rename({str(v): k for k, v in itemids.items()})
                 .with_columns(
                     pl.col('height_inch').mul(self.inch_to_cm).alias('height_inch_in_cm'),
@@ -326,7 +359,6 @@ class mimic4Preparator(DataPreparator):
                             )
                       .join(ditems.select('itemid', 'label'), on='itemid')
                       .drop('hadm_id', 'itemid')
-                      .collect()
                       )
 
         self.save(df_outputs, self.outputevents_savepath)
@@ -342,7 +374,8 @@ class mimic4Preparator(DataPreparator):
 
         keepvars = self._lab_keepvars()
 
-        keepitemids = dlabitems.filter(pl.col('label').is_in(keepvars)).select('itemid').collect()
+        keepitemids = (dlabitems.filter(pl.col('label').is_in(keepvars))
+                       .select('itemid').collect().to_series().to_list())
 
         self.df_lab = (labevents
                        .select('hadm_id', 'itemid', 'charttime', 'valuenum')
@@ -360,8 +393,7 @@ class mimic4Preparator(DataPreparator):
                              unit_los='day',
                              col_value='valuenum')
                        .join(dlabitems.select('itemid', 'label'), on='itemid')
-                       .drop(['hadm_id', 'itemid'])
-                       .collect())
+                       .drop(['hadm_id', 'itemid']))
 
         self.save(self.df_lab, self.lab_savepath)
 
@@ -376,8 +408,8 @@ class mimic4Preparator(DataPreparator):
                        .filter(pl.col('label').is_in(keepvars))
                        .select('itemid')
                        .collect()
-                       .to_numpy()
-                       .flatten())
+                       .to_series()
+                       .to_list())
 
         chartevents = pl.scan_parquet(self.chartevents_parquet_pth)
 
@@ -399,8 +431,7 @@ class mimic4Preparator(DataPreparator):
                    col_value='valuenum',
                    unit_los='day')
              .join(ditems.select('itemid', 'label'), on='itemid')
-             .drop('itemid')
-             .collect(streaming=True))
+             .drop('itemid'))
         
         self.save(ts, self.ts_savepath)
 

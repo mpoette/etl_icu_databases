@@ -5,6 +5,7 @@ Note that this produces the 'raw' data of the BlendedICU dataset.
 The preprocessed BlendedICU dataset will then be obtained with 3_blendedICU.py
 Approximate running time: <1min.
 """
+import resource_limits  # noqa: F401  (must come before polars)
 from mimic4_preprocessing.flat_and_labels import mimic4_FLProcessor
 from mimic4_preprocessing.diagnoses import mimic4_DiagProcessor
 from mimic4_preprocessing.timeseries import mimic4TSP

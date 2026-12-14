@@ -8,6 +8,7 @@ Approximate running time:
     * raw_tables_to_parquet()  30min #only run once. csv.gz -> parquet with no data changes.
     * gen_* : 11min
 """
+import resource_limits  # noqa: F401  (must come before polars)
 from amsterdam_preprocessing.AmsterdamPreparator import AmsterdamPreparator
 
 ams_prep = AmsterdamPreparator(

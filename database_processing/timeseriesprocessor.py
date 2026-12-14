@@ -71,6 +71,8 @@ class TimeseriesProcessor(DataProcessor):
         self.column_template = self._column_template()
         self.pth_long_timeseries = self.dir_long_timeseries + self.dataset + '.parquet'
         self.pth_long_medication = self.dir_long_medication + self.dataset + '.parquet'
+        # Number of patient buckets used to deduplicate the long tables.
+        self.n_unique_buckets = 32
         
         self.expr_dict = {
             'amsterdam': self._harm_expressions_amsterdam(),
@@ -90,7 +92,7 @@ class TimeseriesProcessor(DataProcessor):
         
     @staticmethod
     def collect_if_lazy(df):
-        if isinstance(df, pl.lazyframe.frame.LazyFrame):
+        if isinstance(df, pl.LazyFrame):
             df = df.collect()
         return df.to_pandas()
     
@@ -166,6 +168,14 @@ class TimeseriesProcessor(DataProcessor):
         return table.rename(mapping)
 
 
+    def _str_col_mapping(self):
+        """
+        col_mapping without its non-string keys (variables that have no
+        name in this dataset appear as NaN keys), which polars >= 1 refuses
+        when replacing values of a string column.
+        """
+        return {k: v for k, v in self.col_mapping.items() if isinstance(k, str)}
+
     def add_prefixed_pid(self, lf):
         lf = lf.with_columns(
             (self.dataset+'-'+pl.col(self.idx_col).cast(pl.String)).alias(self.idx_col)
@@ -190,14 +200,14 @@ class TimeseriesProcessor(DataProcessor):
             filters = []
             
             if kept_variables is not None:
-                filters.append(pl.col(self.col_variable).is_in(kept_variables))
+                filters.append(pl.col(self.col_variable).is_in(list(kept_variables)))
             if kept_stays is not None:
-                filters.append(pl.col(self.idx_col_int).is_in(kept_stays))
+                filters.append(pl.col(self.idx_col_int).is_in(list(kept_stays)))
             return filters
         
-        table = (table
-                 .filter(_filters(kept_variables, kept_stays))
-                 )
+        filters = _filters(kept_variables, kept_stays)
+        if filters:
+            table = table.filter(filters)
 
         return table
 
@@ -205,7 +215,7 @@ class TimeseriesProcessor(DataProcessor):
     def _pl_get_variables_from_long_format(self, lf_tslong):
         ver_variables = (lf_tslong
                          .select(pl.col('variable').unique())
-                         .filter(pl.col('variable').is_in(self.cols[self.dataset]))
+                         .filter(pl.col('variable').is_in(self.cols[self.dataset].dropna().to_list()))
                          .collect().to_numpy().flatten()
                          .tolist())
         return ver_variables
@@ -232,25 +242,58 @@ class TimeseriesProcessor(DataProcessor):
                                                         'value': pl.Float32})
 
         lf_wide_melted = (lf_wide
-                          .melt(['patient', 'time'])
+                          .unpivot(index=['patient', 'time'])
                           .with_columns(
                               pl.col('value').cast(pl.Float32, strict=False)
                               )
                           )
         
-        lf = (pl.concat([df.select(sorted(df.columns)) for df in [lf_wide_melted, lf_long]], how='vertical_relaxed')
+        lf = (pl.concat([df.select(sorted(df.collect_schema().names()))
+                         for df in [lf_wide_melted, lf_long]],
+                        how='vertical_relaxed')
               .with_columns(
-                  pl.col('variable').replace(self.col_mapping)
+                  pl.col('variable').replace(self._str_col_mapping())
                   )
              .pipe(self._harmonize_long)
              .pipe(self.add_prefixed_pid)
-             .unique()
               )
-        if not sink:# avoids a weird error on Hirid data.
-            print('Collecting...')
-            lf = lf.collect(streaming=True)
-        self.save(lf, self.pth_long_timeseries)
-        
+        # sink=False avoids a weird error on Hirid data.
+        self._save_unique_by_patient_bucket(lf,
+                                            self.dir_long_timeseries,
+                                            collect=not sink)
+
+    def _save_unique_by_patient_bucket(self, lf, target_dir, collect=False):
+        """
+        Deduplicates `lf` and writes it as {dataset}_{k}.parquet files in
+        target_dir, one file per bucket of patients.
+
+        A global .unique() needs memory proportional to the number of rows,
+        even in streaming mode. The patient id is part of the deduplication
+        key, so deduplicating each bucket of patients separately gives the
+        same result with ~1/n_unique_buckets of the memory. Each bucket
+        re-reads the source: slower, but memory is bounded.
+
+        The former single file {dataset}.parquet and the buckets of a
+        previous run are removed first, otherwise step 4, which reads
+        target_dir/*.parquet, would see duplicated rows.
+        """
+        n_buckets = self.n_unique_buckets
+        target_dir = Path(target_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        old_files = ([target_dir / f'{self.dataset}.parquet']
+                     + list(target_dir.glob(f'{self.dataset}_*.parquet')))
+        for pth in old_files:
+            pth.unlink(missing_ok=True)
+
+        for k in range(n_buckets):
+            print(f'Bucket {k+1}/{n_buckets}', end=' ')
+            lf_bucket = (lf
+                         .filter(pl.col(self.idx_col).hash() % n_buckets == k)
+                         .unique())
+            if collect:
+                lf_bucket = lf_bucket.collect(engine="streaming")
+            self.save(lf_bucket, f'{target_dir}/{self.dataset}_{k}.parquet')
+
     def medication_to_long(self, lf_long_med):
         lf_long_med = (lf_long_med
                        .pipe(self.add_prefixed_pid)
@@ -265,9 +308,8 @@ class TimeseriesProcessor(DataProcessor):
                        .with_columns(
                            pl.col('dose').cast(pl.Float32)
                            )
-                       .unique()
                        )
-        self.save(lf_long_med, self.pth_long_medication)
+        self._save_unique_by_patient_bucket(lf_long_med, self.dir_long_medication)
         
     
     def pl_format_timeseries(self,
@@ -290,12 +332,14 @@ class TimeseriesProcessor(DataProcessor):
                                              values=pl.col('value'),
                                              unique_column_names=self.kept_ts)
 
-        variables = set(lf_tslong_pivoted.columns).union(set(lf_tswide.columns)) - {self.idx_col, self.time_col}
+        variables = (set(lf_tslong_pivoted.collect_schema().names())
+                     .union(set(lf_tswide.collect_schema().names()))
+                     - {self.idx_col, self.time_col})
 
         colsminmax = {k: v for k, v in self.cols_minmax.items() if k in variables}
 
         df_ts = (lf_tslong_pivoted
-                  .join(lf_tswide, on=pl_cols_index, how='outer_coalesce')
+                  .join(lf_tswide, on=pl_cols_index, how='full', coalesce=True)
                   .with_columns(
                       [pl.col(variable).clip(lower_bound=colsminmax[variable]['user_min'],
                                              upper_bound=colsminmax[variable]['user_max'])
@@ -311,7 +355,7 @@ class TimeseriesProcessor(DataProcessor):
             ts_savepath = self.formatted_ts_dir + self.dataset + ".parquet"
         else :
             print('Collecting...')
-            df_ts = df_ts.collect(streaming=True)
+            df_ts = df_ts.collect(engine="streaming")
             ts_savepath = self.formatted_ts_dir + self.dataset + f"_{chunk_number}.parquet"
             
         self.save(df_ts, ts_savepath)
@@ -444,7 +488,7 @@ class TimeseriesProcessor(DataProcessor):
         
         expr_dict = {'magnesium': pl.col('value').mul(0.411),
                     'temperature': (pl.col('value')-32).truediv(1.8),
-                    'glucose': pl.col('value').mul(0.0555),
+                    'blood_glucose': pl.col('value').mul(0.0555),  # mg/dL -> mmol/L
                     'creatinine': pl.col('value').mul(88.40),
                     'calcium': pl.col('value').mul(0.25),
                     'bilirubine': pl.col('value').mul(17.39),
@@ -458,7 +502,7 @@ class TimeseriesProcessor(DataProcessor):
         
         expr_dict = {'magnesium': pl.col('value').mul(0.411),
                     'temperature': (pl.col('value')-32).truediv(1.8),
-                    'glucose': pl.col('value').mul(0.0555),
+                    'blood_glucose': pl.col('value').mul(0.0555),  # mg/dL -> mmol/L
                     'creatinine': pl.col('value').mul(88.40),
                     'calcium': pl.col('value').mul(0.25),
                     'bilirubine': pl.col('value').mul(17.39),
@@ -554,7 +598,7 @@ class TimeseriesProcessor(DataProcessor):
                         'glasgow_coma_score_motor',
                         'glasgow_coma_score_verbal']
 
-        if 'glasgow_coma_score' not in lf.columns:
+        if 'glasgow_coma_score' not in lf.collect_schema().names():
             
             lf = (lf
                   .with_columns(
@@ -566,7 +610,8 @@ class TimeseriesProcessor(DataProcessor):
                   )
         
         lf = lf.with_columns(
-                [pl.lit(None).alias(col) for col in glasgow_cols if col not in lf.columns]
+                [pl.lit(None).alias(col) for col in glasgow_cols
+                 if col not in lf.collect_schema().names()]
                 )
         return lf 
 

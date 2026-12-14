@@ -4,10 +4,18 @@ This code extracts the data from the MIMIC-IV dataset
 
 It creates a set of .parquet files at the specified path 
 ('mimic' in paths.json). 
+Source of the tables:
+    * if 'mimic4_postgres' is set in paths.json, the tables are streamed from
+      the postgres database (database_processing/postgres_export.py). The
+      password is read by psql from %APPDATA%/postgresql/pgpass.conf or from
+      the PGPASSWORD environment variable, never from paths.json;
+    * otherwise the csv.gz files of 'mimic4_source_path' are converted.
+
 Approximate running time: 
     * raw_tables_to_parquet()  19min #only run once. csv.gz -> parquet with no data changes.
     * gen_* : 1min
 """
+import resource_limits  # noqa: F401  (must come before polars)
 from mimic4_preprocessing.mimic4preparator import mimic4Preparator
 
 mimic4_prep = mimic4Preparator(
