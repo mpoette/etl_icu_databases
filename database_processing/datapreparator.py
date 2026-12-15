@@ -134,14 +134,31 @@ class DataPreparator(DataProcessor):
         enc_key = encoding.lower() if isinstance(encoding, str) else encoding
         if (not src_is_multiple_parquet
                 and enc_key in DataPreparator._DUCKDB_ENCODINGS):
-            DataPreparator._write_as_parquet_duckdb(
-                pth_src,
-                pth_tgt,
-                astype_dic=astype_dic,
-                encoding=DataPreparator._DUCKDB_ENCODINGS[enc_key],
-                sep=sep,
-                memory_limit=memory_limit,
-                temp_directory=temp_directory)
+            duckdb_kwargs = dict(astype_dic=astype_dic,
+                                 sep=sep,
+                                 memory_limit=memory_limit,
+                                 temp_directory=temp_directory)
+            duckdb_encoding = DataPreparator._DUCKDB_ENCODINGS[enc_key]
+            try:
+                DataPreparator._write_as_parquet_duckdb(
+                    pth_src, pth_tgt, encoding=duckdb_encoding, **duckdb_kwargs)
+            except Exception as e:
+                # DuckDB's latin-1 reader refuses the bytes 0x80-0x9F
+                # (Windows-1252 characters such as '–'), which Python's
+                # latin-1 codec (used by pandas in BlendedICU) accepts.
+                # The file is then decoded by Python and rewritten as utf-8
+                # before DuckDB reads it: same strings as with pandas.
+                if (duckdb_encoding != 'latin-1'
+                        or 'not latin-1 encoded' not in str(e)):
+                    raise
+                print('  DuckDB refused the latin-1 file: transcoding to utf-8 first')
+                pth_utf8 = str(pth_tgt) + '.utf8.csv'
+                try:
+                    DataPreparator._transcode_to_utf8(pth_src, pth_utf8, 'latin-1')
+                    DataPreparator._write_as_parquet_duckdb(
+                        pth_utf8, pth_tgt, encoding='utf-8', **duckdb_kwargs)
+                finally:
+                    Path(pth_utf8).unlink(missing_ok=True)
             os.replace(pth_tgt, pth_final)
             print('  -> Done')
             return
@@ -171,6 +188,22 @@ class DataPreparator(DataProcessor):
             pqwriter.close()
             os.replace(pth_tgt, pth_final)
         print('  -> Done')
+
+    @staticmethod
+    def _transcode_to_utf8(pth_src, pth_dst, encoding, block_size=2**26):
+        """
+        Rewrites a (possibly gzipped) csv file as an uncompressed utf-8 csv,
+        by blocks of 64 MB. Only for single-byte encodings (latin-1): a block
+        boundary can never cut a character.
+        """
+        import gzip
+        opener = gzip.open if str(pth_src).endswith('.gz') else open
+        with opener(pth_src, 'rb') as src, open(pth_dst, 'wb') as dst:
+            while True:
+                block = src.read(block_size)
+                if not block:
+                    break
+                dst.write(block.decode(encoding).encode('utf-8'))
 
     @staticmethod
     def _write_as_parquet_duckdb(pth_src,
