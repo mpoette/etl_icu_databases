@@ -55,14 +55,27 @@ class OMOP_Medications:
             pd.concat([self.relations.concept_id_1,
                        self.relations.concept_id_2]).unique()
             ).cast(pl.Int64)
+        # An ingredient name is also the name of concepts of other
+        # vocabularies (ATC, SNOMED...) when they are downloaded: only the
+        # standard RxNorm ingredients are kept, one concept_id per name.
+        is_ingredient = (pl.col('concept_name').is_in(self.ingredients)
+                         & pl.col('vocabulary_id').is_in(['RxNorm', 'RxNorm Extension'])
+                         & (pl.col('concept_class_id') == 'Ingredient')
+                         & (pl.col('standard_concept') == 'S'))
         concept = (pl.scan_parquet(concept_pth)
-                   .select('concept_id', 'concept_name')
                    .with_columns(pl.col('concept_id').cast(pl.Int64))
-                   .filter(pl.col('concept_name').is_in(self.ingredients)
+                   .filter(is_ingredient
                            | pl.col('concept_id').is_in(needed_ids.to_list()))
+                   .select('concept_id', 'concept_name')
+                   .unique()
                    .collect()
                    .to_pandas()
                    .set_index('concept_id'))
+        self.ingredient_ids = (pl.scan_parquet(concept_pth)
+                               .with_columns(pl.col('concept_id').cast(pl.Int64))
+                               .filter(is_ingredient)
+                               .select('concept_id')
+                               .collect()['concept_id'].to_list())
         return concept
     
     
@@ -91,10 +104,13 @@ class OMOP_Medications:
                              'https://athena.ohdsi.org/vocabulary/list')
 
     def run(self):
-        med_idx = self.concept.concept_name.isin(self.ingredients)
+        med_idx = self.concept.index.isin(self.ingredient_ids)
         med_concept_ids = (self.concept.loc[med_idx]
                                .reset_index()
                                .set_index('concept_name'))
+        dup = med_concept_ids.index[med_concept_ids.index.duplicated()].unique()
+        if len(dup):
+            raise ValueError(f'Several standard RxNorm ingredients named {list(dup)}')
         med_concept_ids.to_parquet(self.savedir+'med_concept_ids.parquet')
         print('Generating OMOP medication file...')
         keep_idx = self.relations.relationship_id == 'Has brand name'
