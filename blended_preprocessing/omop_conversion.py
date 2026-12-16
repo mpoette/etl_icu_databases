@@ -788,6 +788,19 @@ class OMOP_converter(blendedicuTSP):
         return df
     
     def _load_diagnoses(self):
+        # Only MIMIC-IV has diagnoses: without it (e.g. "datasets":
+        # ["amsterdam"]) step 3 writes no diagnoses.parquet, and
+        # CONDITION_OCCURRENCE is written empty.
+        if not Path(self.diag_savepath).is_file():
+            print(f'No {self.diag_savepath}: no diagnoses (CONDITION_OCCURRENCE empty).')
+            return pd.DataFrame({
+                'source_dataset': pd.Series(dtype=str),
+                'uniquepid': pd.Series(dtype=str),
+                'patient': pd.Series(dtype=str),
+                'diagnosis_name': pd.Series(dtype=str),
+                'diagnosis_concept_id': pd.Series(dtype='Int64'),
+                'diagnosis_start': pd.Series(dtype='datetime64[ns]'),
+                'diagnosis_source_value': pd.Series(dtype=str)})
         df = pd.read_parquet(self.diag_savepath).reset_index()
         return df
 
