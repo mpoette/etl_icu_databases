@@ -42,7 +42,7 @@ class AmsterdamPreparator(DataPreparator):
         """
         Writes the raw AmsterdamUMCdb tables to parquet, once (existing files
         are kept). Depending on sources.amsterdam.type in paths.json, the
-        tables come from the csv.gz files of the release (latin-1 encoded) or
+        tables come from the csv.gz (or .csv) files of the release (Windows-1252 encoded) or
         from a PostgreSQL database (schema set by sources.amsterdam.postgres.schema,
         tables admissions, drugitems, listitems, numericitems, which can be
         renamed with "tables"). The parquet files are the same in both cases.
@@ -52,7 +52,8 @@ class AmsterdamPreparator(DataPreparator):
             [(pth, schema, self._get_name_as_parquet(pth).removesuffix('.parquet'))
              for pth in self.table_pths],
             astype_dic={},
-            encoding='ISO-8859-1')
+            # Declared latin-1, but listitems contains Windows-1252 characters.
+            encoding='cp1252')
 
     def gen_labels(self):
         print('Labels...')
@@ -64,6 +65,25 @@ class AmsterdamPreparator(DataPreparator):
                       )
         
         return self.save(admissions, self.labels_savepath)
+
+    def _offset_from_admission(self, lf, cols):
+        """
+        AmsterdamUMCdb times (measuredat, start, stop...) are milliseconds
+        since the patient's FIRST ICU admission, not since the admission of
+        the row: admissions.admittedat is 0 for a first admission and > 0
+        for a readmission (2,997 of 23,106 admissions in version 1.0.2).
+        Subtracting admittedat gives times relative to the current admission,
+        as the rest of the pipeline expects. Without it, most measurements of
+        readmissions were dated too late and dropped beyond the length of stay
+        (heart rate: 24 % of the rows of readmissions kept, 99.9 % for first
+        admissions).
+        """
+        admitted = (pl.scan_parquet(self.admission_parquet_pth)
+                    .select('admissionid', 'admittedat'))
+        return (lf
+                .join(admitted, on='admissionid', how='left')
+                .with_columns([(pl.col(c) - pl.col('admittedat')).alias(c) for c in cols])
+                .drop('admittedat'))
 
     def gen_medication(self):
         print('Medications...')
@@ -77,7 +97,8 @@ class AmsterdamPreparator(DataPreparator):
                              'start',
                              'stop',
                              'dose',
-                             'doseunit'))
+                             'doseunit')
+                     .pipe(self._offset_from_admission, ['start', 'stop']))
         
         dose_unit_conversions = {
             'g': {"omop_code": "mg",
@@ -147,6 +168,54 @@ class AmsterdamPreparator(DataPreparator):
     GCS_MOTOR_ITEMIDS = [6734, 13072, 14476, 16634, 19636, 19639]
     GCS_VERBAL_ITEMIDS = [6735, 13066, 14482, 16640, 19637, 19640]
 
+    # Several AmsterdamUMCdb items measure the same variable, sometimes in
+    # another unit (checked on AmsterdamUMCdb 1.0.2: one unit per item):
+    #   pCO2 (bloed)        itemid 9990   mmHg   659,807 rows
+    #   PCO2 (bloed) - kPa  itemid 21213  kPa      9,464 rows
+    #   PO2 (bloed)         itemid 9996   mmHg   654,417 rows
+    #   PO2 (bloed) - kPa   itemid 21214  kPa      9,392 rows
+    #   Pauze druk          itemid 12280  cmH2O  310,638 rows (inspiratory pause = plateau)
+    #   Plateau druk        itemid 8878   mbar    20,958 rows
+    # Each source item is renamed to the label of timeseries_variables.csv,
+    # and its value converted from the unit of the row to the target unit.
+    # Rows in a unit without a known conversion are dropped.
+    ITEM_ALIASES = {
+        'pCO2 (bloed)': 'pCO2 (bloed)',
+        'PCO2 (bloed) - kPa': 'pCO2 (bloed)',
+        'PO2 (bloed)': 'PO2 (bloed)',
+        'PO2 (bloed) - kPa': 'PO2 (bloed)',
+        'Pauze druk': 'Pauze druk',
+        'Plateau druk': 'Pauze druk',
+    }
+    TARGET_UNITS = {'pCO2 (bloed)': 'mmHg',
+                    'PO2 (bloed)': 'mmHg',
+                    'Pauze druk': 'cmH2O'}
+    UNIT_FACTORS = {('mmHg', 'mmHg'): 1.0,
+                    ('kPa', 'mmHg'): 7.50062,
+                    ('cmH2O', 'cmH2O'): 1.0,
+                    ('mbar', 'cmH2O'): 1.01972}
+
+    def _harmonize_item_units(self, lf):
+        """
+        Applies ITEM_ALIASES and converts the values of the aliased items
+        according to the unit of each row (column 'unit'). Other items are
+        unchanged. Drops the 'unit' column.
+        """
+        label = pl.col('item').replace(self.ITEM_ALIASES)
+        target = label.replace_strict(self.TARGET_UNITS, default=None, return_dtype=pl.String)
+        factor = pl.lit(None, dtype=pl.Float64)
+        for (unit, tgt), k in self.UNIT_FACTORS.items():
+            factor = pl.when((pl.col('unit') == unit) & (target == tgt)).then(pl.lit(k)).otherwise(factor)
+        return (lf
+                .with_columns(target.alias('_target_unit'), factor.alias('_factor'))
+                .filter(pl.col('_target_unit').is_null() | pl.col('_factor').is_not_null())
+                .with_columns(label.alias('item'),
+                              pl.when(pl.col('_target_unit').is_null())
+                              .then(pl.col('value'))
+                              .otherwise(pl.col('value') * pl.col('_factor'))
+                              .alias('value'))
+                .drop('unit', '_target_unit', '_factor'))
+
     def _kept_timeseries_items(self):
         """
         Amsterdam item names listed in timeseries_variables.csv. Same list as
@@ -167,6 +236,7 @@ class AmsterdamPreparator(DataPreparator):
                                 'value',
                                 'valueid',
                                 'measuredat')
+                        .pipe(self._offset_from_admission, ['measuredat'])
                         .pipe(self.pl_prepare_tstable,
                               col_offset='measuredat',
                               col_variable='item',
@@ -175,11 +245,23 @@ class AmsterdamPreparator(DataPreparator):
                               unit_los='hour'))
 
         # Only the GCS items are collected in memory to compute the score.
+        # The score is computed from 'valueid' (integer code of the answer):
+        # 'value' is the text of the answer ('4 Spontaan'), which the float
+        # cast of pl_prepare_tstable turns to null, so lf_listitems has no
+        # GCS row left.
         gcs_itemids = (self.GCS_EYE_ITEMIDS
                        + self.GCS_MOTOR_ITEMIDS
                        + self.GCS_VERBAL_ITEMIDS)
-        df_gcs_items = (lf_listitems
+        df_gcs_items = (pl.scan_parquet(self.listitems_parquet_pth)
                         .filter(pl.col('itemid').is_in(gcs_itemids))
+                        .select('admissionid', 'itemid', 'valueid', 'measuredat')
+                        .pipe(self._offset_from_admission, ['measuredat'])
+                        .pipe(self.pl_prepare_tstable,
+                              col_offset='measuredat',
+                              col_variable='itemid',
+                              col_value='valueid',
+                              unit_offset='millisecond',
+                              unit_los='hour')
                         .select('admissionid', self.col_offset, 'valueid', 'itemid')
                         .collect(engine="streaming")
                         .to_pandas())
@@ -193,8 +275,11 @@ class AmsterdamPreparator(DataPreparator):
     def _compute_gcs(self, df):
         """
         The Glasgow Coma Scores are not provided in the raw dataset. 
-        They can be computed. See the sql file on he Amsterdam GitHub:
-        https://github.com/AmsterdamUMC/AmsterdamUMCdb/blob/master/amsterdamumcdb/sql/common/gcs.sql
+        They can be computed. See the sql file on the Amsterdam GitHub:
+        https://github.com/AmsterdamUMC/AmsterdamUMCdb/blob/master/amsterdamumcdb/sql/common/legacy/gcs.sql
+        The rules below follow that file (the BlendedICU version used
+        5 - valueid for item 6734 and valueid - 5 for item 19637, which gave
+        motor scores of -1 and verbal scores up to 9).
         """
         df = df.set_index(["admissionid", self.col_offset])[['valueid', 'itemid']]
 
@@ -208,14 +293,15 @@ class AmsterdamPreparator(DataPreparator):
         df_eye = df_eye.drop(columns="itemid")
         df_eye = df_eye.rename(columns={"valueid":"eyes_score"})
 
-        df_motor.loc[df_motor.itemid.isin([6734]), 'valueid'] = 5 - df_motor.loc[df_motor.itemid.isin([6734]), 'valueid']
+        df_motor.loc[df_motor.itemid.isin([6734]), 'valueid'] = 7 - df_motor.loc[df_motor.itemid.isin([6734]), 'valueid']
         df_motor.loc[df_motor.itemid.isin([14476, 16634, 19636]), 'valueid'] -= 6
         df_motor.loc[df_motor.itemid.isin([19639]), 'valueid'] -= 12
         df_motor = df_motor.drop(columns="itemid")
         df_motor = df_motor.rename(columns={"valueid":"motor_score"})
            
         df_verbal.loc[df_verbal.itemid.isin([6735]), 'valueid'] = 6 - df_verbal.loc[df_verbal.itemid.isin([6735]), 'valueid']
-        df_verbal.loc[df_verbal.itemid.isin([14482, 16640, 19637]), 'valueid'] -= 5
+        df_verbal.loc[df_verbal.itemid.isin([14482, 16640]), 'valueid'] -= 5
+        df_verbal.loc[df_verbal.itemid.isin([19637]), 'valueid'] -= 9
         df_verbal.loc[df_verbal.itemid.isin([19640]), 'valueid'] -= 15
         df_verbal.loc[df_verbal.valueid < 1] = 1
         df_verbal = df_verbal.drop(columns="itemid")
@@ -234,7 +320,9 @@ class AmsterdamPreparator(DataPreparator):
         # Only the items used at step 2 are kept, and the result is streamed
         # to disk (sink_parquet) instead of being collected in memory.
         lf = (pl.scan_parquet(self.numericitems_parquet_pth)
-              .select('admissionid', 'item', 'value', 'measuredat')
+              .select('admissionid', 'item', 'value', 'unit', 'measuredat')
+              .pipe(self._offset_from_admission, ['measuredat'])
+              .pipe(self._harmonize_item_units)
               .pipe(self.pl_prepare_tstable,
                     keepvars=self._kept_timeseries_items(),
                     col_offset='measuredat',

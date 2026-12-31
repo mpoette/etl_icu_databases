@@ -85,12 +85,28 @@ class DataPreparator(DataProcessor):
             raise ValueError(f'No folder given for the {self.dataset} files: set '
                              f'sources.{self.dataset}.path in paths.json.')
         for csv_pth, _, _ in tables:
-            src = self.source_pth + csv_pth.lstrip('/')
+            src = self._find_source_file(self.source_pth + csv_pth.lstrip('/'))
             tgt = self.raw_as_parquet_pth + self._get_name_as_parquet(csv_pth)
             if Path(tgt).is_file() and not overwrite:
                 print(f'{tgt} exists, skipped (set overwrite_raw_parquet to convert again).')
                 continue
             self.write_as_parquet(src, tgt, **write_kwargs)
+
+    @staticmethod
+    def _find_source_file(pth):
+        """
+        Returns pth, or the same file with the other compression: releases
+        are distributed as .csv.gz but are often stored decompressed (.csv),
+        and DuckDB reads both. Raises FileNotFoundError if neither exists.
+        """
+        pth = Path(pth)
+        if pth.is_file():
+            return str(pth)
+        other = (pth.with_suffix('') if pth.suffix == '.gz'
+                 else pth.with_name(pth.name + '.gz'))
+        if other.is_file():
+            return str(other)
+        raise FileNotFoundError(f'{pth} not found (nor {other.name}).')
 
     # Encodings that DuckDB's CSV reader handles natively.
     _DUCKDB_ENCODINGS = {None: 'utf-8',
@@ -98,7 +114,11 @@ class DataPreparator(DataProcessor):
                          'utf8': 'utf-8',
                          'iso-8859-1': 'latin-1',
                          'latin-1': 'latin-1',
-                         'latin1': 'latin-1'}
+                         'latin1': 'latin-1',
+                         # Read as latin-1 when possible, else transcoded,
+                         # see _single_byte_source().
+                         'cp1252': 'latin-1',
+                         'windows-1252': 'latin-1'}
 
     # pandas dtypes used in astype_dic -> DuckDB types.
     _DUCKDB_TYPES = {str: 'VARCHAR',
@@ -123,10 +143,11 @@ class DataPreparator(DataProcessor):
         memory footprint (`memory_limit`) and spills to `temp_directory` if
         needed. The former pandas implementation (chunks of `chunksize` rows)
         is kept as a fallback for multi-parquet sources, for encodings that
-        DuckDB does not support (e.g. 'unicode_escape' for HiRID), and for
-        latin-1 files containing C1 control bytes (0x80-0x9F): DuckDB's
-        latin-1 reader refuses them, the pandas latin-1 codec decodes every
-        byte (as BlendedICU always did).
+        DuckDB does not support (e.g. 'unicode_escape' for HiRID), and as a
+        safety net for latin-1 input that DuckDB still rejects. Single-byte
+        files containing bytes 0x80-0x9F (Windows-1252 punctuation, which
+        DuckDB's latin-1 reader refuses) are first transcoded to a temporary
+        UTF-8 file (`_single_byte_source`), so DuckDB can still be used.
         """
         print(f'Writing {pth_tgt}')
         Path(pth_tgt).parent.mkdir(exist_ok=True)
@@ -138,12 +159,21 @@ class DataPreparator(DataProcessor):
         if (not src_is_multiple_parquet
                 and enc_key in DataPreparator._DUCKDB_ENCODINGS):
             import duckdb
+            duckdb_encoding = DataPreparator._DUCKDB_ENCODINGS[enc_key]
+            if temp_directory is None:
+                temp_directory = str(Path(pth_final).parent / 'duckdb_tmp')
+            # Windows-1252 bytes 0x80-0x9F (rejected by DuckDB's latin-1
+            # reader) are transcoded to a temporary UTF-8 file first, so
+            # that e.g. 0x92 becomes a right single quote.
+            pth_utf8 = None
+            if duckdb_encoding == 'latin-1':
+                pth_utf8 = DataPreparator._single_byte_source(pth_src, temp_directory)
             try:
                 DataPreparator._write_as_parquet_duckdb(
-                    pth_src,
+                    pth_utf8 or pth_src,
                     pth_tgt,
                     astype_dic=astype_dic,
-                    encoding=DataPreparator._DUCKDB_ENCODINGS[enc_key],
+                    encoding='utf-8' if pth_utf8 else duckdb_encoding,
                     sep=sep,
                     memory_limit=memory_limit,
                     temp_directory=temp_directory)
@@ -151,16 +181,17 @@ class DataPreparator(DataProcessor):
                 print('  -> Done')
                 return
             except duckdb.InvalidInputException as exc:
-                # DuckDB's latin-1 reader rejects the C1 control bytes
-                # (0x80-0x9F) that Windows-1252 exports may contain (e.g.
-                # the right single quote 0x92 of "FFP's" in AmsterdamUMCdb
-                # listitems). Fall back to the pandas reader below, whose
-                # latin-1 codec decodes every byte.
+                # Safety net: if DuckDB still rejects the latin-1 input,
+                # fall back to the pandas reader below, whose codec decodes
+                # every byte.
                 if 'latin-1' not in str(exc):
                     raise
                 print(f'  DuckDB cannot read {pth_src} (latin-1 file with C1 '
                       f'control bytes), converting with pandas instead '
                       f'(slower, more memory).')
+            finally:
+                if pth_utf8:
+                    Path(pth_utf8).unlink(missing_ok=True)
 
         pqwriter = None
 
@@ -187,6 +218,52 @@ class DataPreparator(DataProcessor):
             pqwriter.close()
             os.replace(pth_tgt, pth_final)
         print('  -> Done')
+
+    @staticmethod
+    def _open_binary(pth):
+        import gzip
+        return gzip.open(pth, 'rb') if str(pth).endswith('.gz') else open(pth, 'rb')
+
+    @staticmethod
+    def _single_byte_source(pth_src, temp_directory, chunk_size=64 * 2**20):
+        """
+        Handles csv files declared as latin-1 that are in fact Windows-1252
+        (AmsterdamUMCdb: e.g. a single "’" byte 0x92 in listitems). DuckDB's
+        latin-1 reader rejects the bytes 0x80-0x9F, which Windows-1252 uses
+        for characters such as ’ € œ.
+
+        The file is scanned in chunks (bounded memory). Returns None if it has
+        no such byte: DuckDB then reads it as latin-1 directly. Otherwise the
+        file is transcoded from Windows-1252 to a temporary UTF-8 file in
+        temp_directory, whose path is returned (the caller deletes it). The
+        five bytes undefined in Windows-1252 are kept as their latin-1 code
+        points, so no byte is lost.
+        """
+        import codecs
+        import re
+
+        c1_bytes = re.compile(rb'[\x80-\x9f]')
+        with DataPreparator._open_binary(pth_src) as f:
+            while chunk := f.read(chunk_size):
+                if c1_bytes.search(chunk):
+                    break
+            else:
+                return None
+
+        def _latin1_fallback(err):
+            return (err.object[err.start:err.end].decode('latin-1'), err.end)
+
+        codecs.register_error('cp1252_latin1_fallback', _latin1_fallback)
+        Path(temp_directory).mkdir(parents=True, exist_ok=True)
+        pth_utf8 = Path(temp_directory) / (Path(pth_src).name.split('.')[0] + '.utf8.csv')
+        print(f'  {Path(pth_src).name} contains Windows-1252 characters: '
+              f'transcoding to {pth_utf8}', flush=True)
+        decoder = codecs.getincrementaldecoder('cp1252')(errors='cp1252_latin1_fallback')
+        with DataPreparator._open_binary(pth_src) as f, open(pth_utf8, 'w', encoding='utf-8', newline='') as out:
+            while chunk := f.read(chunk_size):
+                out.write(decoder.decode(chunk))
+            out.write(decoder.decode(b'', final=True))
+        return str(pth_utf8)
 
     @staticmethod
     def _write_as_parquet_duckdb(pth_src,

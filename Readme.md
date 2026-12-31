@@ -24,7 +24,8 @@ Contents
 4. [Files produced](#files-produced)
 5. [Vocabulary: INDICATE concept sets](#vocabulary-indicate-concept-sets)
 6. [Adding a variable](#adding-a-variable)
-7. [Changes from BlendedICU](#changes-from-blendedicu)
+7. [Source-specific mappings and known data issues](#source-specific-mappings-and-known-data-issues)
+8. [Changes from BlendedICU](#changes-from-blendedicu)
 
 Installation
 ---
@@ -267,6 +268,79 @@ parquet files are reused. Only numeric variables go to `MEASUREMENT`; drugs
 are mapped in `auxillary_files/medications_v11.json` and diagnoses in
 `auxillary_files/diagnoses.json`.
 
+Source-specific mappings and known data issues
+---
+This ETL converts and maps the source data; it does **not** clean outliers.
+Values are kept as recorded, apart from the bounds `user_min` / `user_max` of
+`timeseries_variables.csv` inherited from BlendedICU. Outliers are left to a
+separate, downstream script. The issues below were measured on the full
+data (AmsterdamUMCdb 1.0.2 and MIMIC-IV, December 2026 run) and are documented
+so that this script can deal with them.
+
+### AmsterdamUMCdb items merged into one variable
+Several items measure the same variable. Each is renamed and converted from
+the unit of each row (`ITEM_ALIASES`, `TARGET_UNITS` and `UNIT_FACTORS` in
+`amsterdam_preprocessing/AmsterdamPreparator.py`); a row in a unit without
+a known conversion is dropped.
+
+| Variable | Item (itemid) | Unit | Rows in numericitems | Conversion |
+|---|---|---|---|---|
+| paCO2 | pCO2 (bloed) (9990) | mmHg | 659,807 | none |
+| paCO2 | PCO2 (bloed) - kPa (21213) | kPa | 9,464 | × 7.50062 → mmHg |
+| paO2 | PO2 (bloed) (9996) | mmHg | 654,417 | none |
+| paO2 | PO2 (bloed) - kPa (21214) | kPa | 9,392 | × 7.50062 → mmHg |
+| plateau_pressure | Pauze druk (12280) | cmH2O | 310,638 | none |
+| plateau_pressure | Plateau druk (8878) | mbar | 20,958 | × 1.01972 → cmH2O |
+
+Not included: `PCO2` (6846) and `PO2` (7433), about 25,000 rows each in
+mmHg, whose name does not say whether the sample is arterial.
+
+Apart from the merges above, each variable uses **one** AmsterdamUMCdb item,
+as in BlendedICU. Items that measure the same variable and are not used
+(possible extensions, not decided):
+
+| Variable | Item used | Other items (itemid) |
+|---|---|---|
+| temperature | Temp Bloed | 13058, 13059, 13060, 13061, 13062, 13952, 16110 |
+| respiratory_rate | Ademfreq. (12266, ventilator) | 8874 (monitor), 8873 |
+| FiO2 | FiO2 % (6699) | 12279 (O2 concentratie, 15.6 million rows), 12369, 16246 |
+| potassium | K (onv.ISE) (bloed) (10285) | 9927, 6835, 9556 |
+| sodium | Natrium (bloed) (9924) | 10284, 6840, 9555 |
+| urine_output | UrineCAD | other urine items |
+| several labs | current lab items | older lab items (7433, 6846, 6848, 6810, 6778, 6836, 6850...) |
+
+### Times of readmissions (AmsterdamUMCdb)
+`measuredat`, `start` and `stop` are milliseconds since the patient's
+**first** ICU admission; `admissions.admittedat` is 0 for a first admission
+and > 0 for the 2,997 readmissions (of 23,106 admissions). The ETL subtracts
+`admittedat` (`AmsterdamPreparator._offset_from_admission`) for
+numericitems, listitems, the Glasgow scores and drugitems. Before this fix,
+the measurements of readmissions were dated too late and most were dropped
+beyond the length of stay (heart rate kept for 24 % of their rows, against
+99.9 % for first admissions).
+
+### Glasgow Coma Scale (AmsterdamUMCdb)
+The scores are computed from `valueid` of the listitems, following the
+official [gcs.sql](https://github.com/AmsterdamUMC/AmsterdamUMCdb/blob/master/amsterdamumcdb/sql/common/legacy/gcs.sql).
+Scores with a missing component have no total and are not exported. MIMIC-IV
+has the three components but no total score (as in BlendedICU).
+
+### Values to handle downstream
+Share of values in the OMOP `MEASUREMENT` table:
+
+| Variable | Database | Rows | Issue |
+|---|---|---|---|
+| noninvasive systolic / diastolic / mean blood pressure | AmsterdamUMCdb | about 155,000 each | 5.3 % equal to 0 (about 2,000 persons) |
+| noninvasive blood pressures | MIMIC-IV | about 4,065,000 each | < 0.01 % equal to 0 |
+| tidal_volume_setting | AmsterdamUMCdb | 41,710 | 33.4 % below 20 mL (144 persons): probably another unit or a ventilator code; values below 1 are already multiplied by 1000 (litres → mL, as in BlendedICU) |
+| tidal_volume_setting | MIMIC-IV | 327,368 | 0.8 % equal to 0 |
+
+### Source encoding (AmsterdamUMCdb)
+The csv files are declared latin-1 but are Windows-1252 (one `’`, byte 0x92,
+in listitems). Files containing such bytes are transcoded to a temporary
+UTF-8 file before the conversion to parquet
+(`DataPreparator._single_byte_source`).
+
 Changes from BlendedICU
 ---
 - **Sources**: each database can be read from its csv.gz files or from
@@ -286,8 +360,12 @@ Changes from BlendedICU
   truncation of `location_id`, GCS motor/verbal swap, MIMIC-IV glucose left in
   mg/dL, wrong unit concepts, ventilator mode codes exported as numeric
   measurements, shared state between successive OMOP converters, step 0
-  overwriting the versioned list of drug names.
-
+  overwriting the versioned list of drug names; AmsterdamUMCdb: Glasgow
+  scores empty (computed from a text column) and two wrong item rules,
+  kPa blood gases and most plateau pressures ignored, Windows-1252 files
+  rejected, `.csv` files not found, times of readmissions not relative to
+  their own admission (see
+  [known data issues](#source-specific-mappings-and-known-data-issues)).
 - **Prediction targets** (DyPO-ICU: death or withdrawal of treatment,
   without using the future):
   * MIMIC-IV death = death **in the ICU** (`admissions.deathtime` before the
@@ -315,8 +393,9 @@ Changes from BlendedICU
 
 Limitations: only MIMIC-IV and AmsterdamUMCdb were migrated and tested (the
 eICU, HiRID and MIMIC-III scripts are as in BlendedICU, files only);
-`DRUG_EXPOSURE` is still disabled, as in BlendedICU; the AmsterdamUMCdb path
-was tested on synthetic data only.
+`DRUG_EXPOSURE` is still disabled, as in BlendedICU. Both databases were run
+on their full data (MIMIC-IV from PostgreSQL, AmsterdamUMCdb 1.0.2 from csv
+files); the CONCEPT table used for those runs was not the Athena vocabulary.
 
 Original README
 ===

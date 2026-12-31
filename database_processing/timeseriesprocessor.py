@@ -241,11 +241,15 @@ class TimeseriesProcessor(DataProcessor):
             lf_long = pl.LazyFrame(schema=cols_index | {'variable':pl.String,
                                                         'value': pl.Float32})
 
+        # A wide row may lack some columns (e.g. a GCS without its verbal
+        # component, hence without a total): empty values are dropped, as
+        # they are for the long tables at extraction.
         lf_wide_melted = (lf_wide
                           .unpivot(index=['patient', 'time'])
                           .with_columns(
                               pl.col('value').cast(pl.Float32, strict=False)
                               )
+                          .drop_nulls('value')
                           )
         
         lf = (pl.concat([df.select(sorted(df.collect_schema().names()))

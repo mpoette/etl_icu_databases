@@ -11,7 +11,7 @@ concept_id;blended;eicu;mimic4;mimic3;amsterdam;hirid;categories;user_min;user_m
 4174894;temperature;temperature;Temperature Fahrenheit;Temperature Fahrenheit;Temp Bloed;Core body temperature;Vitals;0;;1;mean;586323
 4313591;respiratory_rate;Respiratory Rate;Respiratory Rate;Respiratory Rate;Ademfreq.;Respiratory rate;Vitals;0;;1;mean;8541
 44782827;expiratory_tidal_volume;Exhaled TV (patient);Tidal Volume (observed);Tidal Volume (observed);Exp. tidal volume;Expiratory tidal volume;Vitals;0;;1;mean;8587
-44782825;plateau_pressure;Plateau Pressure;Plateau Pressure;Plateau Pressure;Plateau druk;Plateau pressure;Respiratory;0;;1;mean;44777590
+44782825;plateau_pressure;Plateau Pressure;Plateau Pressure;Plateau Pressure;Pauze druk;Plateau pressure;Respiratory;0;;1;mean;44777590
 3007469;respiratory_rate_setting;Vent Rate;Respiratory Rate (Set);Respiratory Rate (Set);Adem Frequentie (Set);Ventilator rate;Respiratory;0;;1;mean;8541
 3012410;tidal_volume_setting;Tidal Volume (set);Tidal Volume (set);Tidal Volume (set);Tidal Volume (Set);Tidal volume setting;Respiratory;0;;1;mean;8587
 4353936;FiO2;FiO2;Inspired O2 Fraction;Inspired O2 Fraction;FiO2 %;Inspired oxygen concentration;Respiratory;0;100;1;mean;8554
